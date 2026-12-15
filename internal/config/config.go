@@ -2,17 +2,20 @@ package config
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 )
 
-const AppVersion = "5.0.0"
+const AppVersion = "5.1.0"
 
 type WarpAccount struct {
 	PrivateKey    string `json:"privateKey"`
 	PublicKey     string `json:"publicKey"`
 	PeerPublicKey string `json:"peerPublicKey"`
+	Endpoint      string `json:"endpoint,omitempty"`
 	IPv4          string `json:"ipv4"`
 	IPv6          string `json:"ipv6"`
 	DeviceID      string `json:"deviceId"`
@@ -76,6 +79,9 @@ type NodeInfo struct {
 	JitterMs     int    `json:"jitterMs"`
 	LossPct      int    `json:"lossPct"`
 	Score        int    `json:"score"`
+	TargetIP     string `json:"targetIp,omitempty"`
+	GamePingMs   int    `json:"gamePingMs,omitempty"`
+	CheckedAt    int64  `json:"checkedAt,omitempty"`
 }
 
 type CustomGame struct {
@@ -132,6 +138,7 @@ type Settings struct {
 	ExcludedRanges     map[string][]string     `json:"excludedRanges"`
 	ManualRanges       map[string][]string     `json:"manualRanges"`
 	SeenServers        map[string][]SeenServer `json:"seenServers"`
+	PingTargets        map[string]string       `json:"pingTargets"`
 }
 
 type Store struct {
@@ -179,6 +186,7 @@ func DefaultSettings() Settings {
 		ExcludedRanges:     map[string][]string{},
 		ManualRanges:       map[string][]string{},
 		SeenServers:        map[string][]SeenServer{},
+		PingTargets:        map[string]string{},
 	}
 }
 
@@ -249,6 +257,9 @@ func normalizeSettings(st *Settings) {
 	if st.SeenServers == nil {
 		st.SeenServers = map[string][]SeenServer{}
 	}
+	if st.PingTargets == nil {
+		st.PingTargets = map[string]string{}
+	}
 }
 
 func migrateLegacyPythonSettings(dir string, dst *Settings) {
@@ -303,14 +314,49 @@ func migrateLegacyPythonSettings(dir string, dst *Settings) {
 	}
 }
 
+func cloneLists[T any](src map[string][]T) map[string][]T {
+	dst := make(map[string][]T, len(src))
+	for k, list := range src {
+		dst[k] = slices.Clone(list)
+	}
+	return dst
+}
+
+// The engine and the UI take snapshots frequently. Keep each snapshot isolated
+// without encoding the entire subscription and server history as JSON twice.
 func (s *Store) Get() Settings {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	raw, _ := json.Marshal(s.data)
-	var copySt Settings
-	_ = json.Unmarshal(raw, &copySt)
-	normalizeSettings(&copySt)
-	return copySt
+	st := s.data
+	if st.Warp != nil {
+		w := *st.Warp
+		st.Warp = &w
+	}
+	if st.Masque != nil {
+		m := *st.Masque
+		st.Masque = &m
+	}
+	if st.CustomTunnel != nil {
+		c := *st.CustomTunnel
+		c.S, c.H, c.I = maps.Clone(c.S), maps.Clone(c.H), maps.Clone(c.I)
+		st.CustomTunnel = &c
+	}
+	st.Proxies = slices.Clone(st.Proxies)
+	st.Nodes = slices.Clone(st.Nodes)
+	st.BlockedIPs = slices.Clone(st.BlockedIPs)
+	st.CustomGames = slices.Clone(st.CustomGames)
+	for i := range st.CustomGames {
+		g := &st.CustomGames[i]
+		g.Processes = slices.Clone(g.Processes)
+		g.PresetRanges = slices.Clone(g.PresetRanges)
+		g.IgnoreRanges = slices.Clone(g.IgnoreRanges)
+	}
+	st.LearnedRanges = cloneLists(st.LearnedRanges)
+	st.ExcludedRanges = cloneLists(st.ExcludedRanges)
+	st.ManualRanges = cloneLists(st.ManualRanges)
+	st.SeenServers = cloneLists(st.SeenServers)
+	st.PingTargets = maps.Clone(st.PingTargets)
+	return st
 }
 
 func (s *Store) Update(fn func(*Settings)) error {

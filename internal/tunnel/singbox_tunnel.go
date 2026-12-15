@@ -17,7 +17,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -31,7 +30,6 @@ type SingBoxConfig struct {
 
 type SingBoxTunnel struct {
 	mu         sync.Mutex
-	cmd        *exec.Cmd
 	cancel     context.CancelFunc
 	ifaceName  string
 	endpointIP string
@@ -41,6 +39,7 @@ type SingBoxTunnel struct {
 	rxTotal    atomic.Uint64
 	txTotal    atomic.Uint64
 	startedTS  int64
+	exited     <-chan error
 }
 
 func pickFreeLocalPort() int {
@@ -132,36 +131,55 @@ func StartSingBox(ctx context.Context, cfg SingBoxConfig) (*SingBoxTunnel, error
 
 	if err := cmd.Start(); err != nil {
 		cancel()
+		_ = os.Remove(confPath)
 		return nil, fmt.Errorf("не удалось запустить sing-box: %w", err)
 	}
 	_ = os.WriteFile(pidFilePath(), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
 
-	// Wait ~1.2s for sing-box to bring up Wintun interface ABIRoute (or fail fast if config rejected)
+	// Wait for Wintun readiness instead of sleeping through fast startups.
 	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
-
-	select {
-	case waitErr := <-exited:
-		cancel()
-		_ = os.Remove(pidFilePath())
-		msg := strings.TrimSpace(stderrBuf.String())
-		if msg == "" && waitErr != nil {
-			msg = waitErr.Error()
+	go func() { exited <- cmd.Wait(); close(exited) }()
+	ready := false
+	defer func() {
+		if !ready {
+			cancel()
+			<-exited
+			_ = os.Remove(pidFilePath())
+			_ = os.Remove(confPath)
 		}
-		return nil, fmt.Errorf("ядро VLESS/Hysteria2 завершилось с ошибкой: %s", msg)
-	case <-time.After(1400 * time.Millisecond):
+	}()
+	ticker := time.NewTicker(80 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(7 * time.Second)
+	defer deadline.Stop()
+wait:
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case waitErr := <-exited:
+			msg := strings.TrimSpace(stderrBuf.String())
+			if msg == "" && waitErr != nil {
+				msg = waitErr.Error()
+			}
+			return nil, fmt.Errorf("ядро sing-box завершилось с ошибкой: %s", msg)
+		case <-deadline.C:
+			return nil, fmt.Errorf("адаптер sing-box не появился за 7 секунд")
+		case <-ticker.C:
+			if nic, err := net.InterfaceByName(InterfaceName); err == nil && nic.Flags&net.FlagUp != 0 {
+				if addresses, _ := nic.Addrs(); len(addresses) > 0 {
+					break wait
+				}
+			}
+		}
 	}
 
 	cleanRoutes := netwin.NormalizePrefixes(cfg.Routes, epIPv4)
 	if err := netwin.SyncRoutes(InterfaceName, epIPv4, cfg.PhysNIC, cleanRoutes, nil); err != nil {
-		cancel()
-		_ = cmd.Process.Kill()
-		_ = os.Remove(pidFilePath())
 		return nil, err
 	}
 
 	t := &SingBoxTunnel{
-		cmd:        cmd,
 		cancel:     cancel,
 		ifaceName:  InterfaceName,
 		endpointIP: epIPv4,
@@ -169,11 +187,13 @@ func StartSingBox(ctx context.Context, cfg SingBoxConfig) (*SingBoxTunnel, error
 		applied:    cleanRoutes,
 		confPath:   confPath,
 		startedTS:  time.Now().Unix(),
+		exited:     exited,
 	}
 
 	if clashPort > 0 {
 		go t.streamTraffic(runCtx, clashPort)
 	}
+	ready = true
 	return t, nil
 }
 
@@ -208,6 +228,9 @@ func (t *SingBoxTunnel) streamTraffic(ctx context.Context, port int) {
 func (t *SingBoxTunnel) UpdateRoutes(desiredPrefixes []string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if !t.Stats().Connected {
+		return net.ErrClosed
+	}
 	clean := netwin.NormalizePrefixes(desiredPrefixes, t.endpointIP)
 	if err := netwin.SyncRoutes(t.ifaceName, t.endpointIP, t.physNIC, clean, t.applied); err != nil {
 		return err
@@ -225,26 +248,28 @@ func (t *SingBoxTunnel) AppliedRoutes() []string {
 }
 
 func (t *SingBoxTunnel) Stats() Stats {
+	connected := true
+	select {
+	case <-t.exited:
+		connected = false
+	default:
+	}
 	return Stats{
 		RxBytes:          t.rxTotal.Load(),
 		TxBytes:          t.txTotal.Load(),
 		LastHandshakeSec: t.startedTS,
-		Connected:        t.startedTS > 0,
+		Connected:        connected,
 	}
 }
 
 func (t *SingBoxTunnel) Close() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.cancel != nil {
-		t.cancel()
-		t.cancel = nil
-	}
-	if t.cmd != nil && t.cmd.Process != nil {
-		_ = t.cmd.Process.Signal(syscall.SIGTERM)
-		_ = t.cmd.Process.Kill()
-	}
-	_ = os.Remove(pidFilePath())
 	netwin.CleanupRoutes(t.ifaceName, t.endpointIP, t.applied)
+	t.applied = nil
+	t.cancel()
+	<-t.exited
+	_ = os.Remove(pidFilePath())
+	_ = os.Remove(t.confPath)
 	return nil
 }

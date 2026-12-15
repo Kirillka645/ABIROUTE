@@ -5,6 +5,7 @@ package radar
 import (
 	"abiroute/internal/netwin"
 	"encoding/binary"
+	"maps"
 	"net/netip"
 	"sort"
 	"strings"
@@ -22,9 +23,9 @@ const (
 )
 
 var (
-	modIphlpRadar            = windows.NewLazySystemDLL("iphlpapi.dll")
-	procGetExtendedTcpTable  = modIphlpRadar.NewProc("GetExtendedTcpTable")
-	procGetExtendedUdpTable  = modIphlpRadar.NewProc("GetExtendedUdpTable")
+	modIphlpRadar           = windows.NewLazySystemDLL("iphlpapi.dll")
+	procGetExtendedTcpTable = modIphlpRadar.NewProc("GetExtendedTcpTable")
+	procGetExtendedUdpTable = modIphlpRadar.NewProc("GetExtendedUdpTable")
 )
 
 type mibTcpRowOwnerPid struct {
@@ -70,8 +71,19 @@ func (t *Tracker) SetTargetProcesses(names []string, excludeEndpointIP string) {
 			m[clean] = struct{}{}
 		}
 	}
+	if !maps.Equal(m, t.wantedNames) {
+		t.activePIDs = map[uint32]struct{}{}
+		t.hits = map[string]*EndpointHit{}
+		t.lastGameOn = false
+	}
 	t.wantedNames = m
 	t.excludeIP = strings.TrimSpace(excludeEndpointIP)
+}
+
+func (t *Tracker) ResetHits() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.hits = map[string]*EndpointHit{}
 }
 
 func (t *Tracker) Start() {
@@ -162,16 +174,13 @@ func (t *Tracker) recordHit(ip string, port int, proto string, minNewPackets int
 			notify = &cp
 		}
 	} else {
-		prevPkts := h.Packets
 		h.Packets++
 		h.LastSeen = now
 		if proto == "UDP" && h.Proto != "UDP" {
 			h.Proto = "UDP"
 			h.Role = "Сервер рейда (UDP)"
 			h.Port = port
-		}
-		// Trigger UDP discovery once >= 3 packets confirm real raid/match traffic (filters stray DNS/STUN noise)
-		if prevPkts == 2 && h.Packets == 3 {
+			h.Packets = 1
 			cp := *h
 			notify = &cp
 		}
@@ -200,8 +209,23 @@ func (t *Tracker) pollProcessesAndTables() {
 	gameOn := len(pids) > 0
 
 	t.mu.Lock()
+	if !t.running || !maps.Equal(wanted, t.wantedNames) {
+		t.mu.Unlock()
+		return
+	}
 	t.activePIDs = pids
 	changed := gameOn != t.lastGameOn
+	if !gameOn && changed {
+		clear(t.hits)
+	}
+	if gameOn {
+		cutoff := time.Now().Unix() - 90
+		for ip, h := range t.hits {
+			if h.LastSeen < cutoff {
+				delete(t.hits, ip)
+			}
+		}
+	}
 	t.lastGameOn = gameOn
 	t.mu.Unlock()
 

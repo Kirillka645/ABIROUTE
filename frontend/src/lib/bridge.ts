@@ -15,8 +15,8 @@ declare global {
 }
 
 const fallbackState: DashboardState = {
-  version: '5.0.0',
-  isAdmin: true,
+  version: '5.1.0',
+  isAdmin: false,
   status: 'idle',
   statusText: 'Готов к ускорению в 1 клик',
   busy: false,
@@ -27,19 +27,20 @@ const fallbackState: DashboardState = {
     shortCode: 'ABI',
     category: 'Тактический экстракшен-шутер',
     regionHint: 'Европа · Азия · Америка',
-    description: 'Точечный split-tunnel только для серверов лобби и рейдов. Остальной трафик ПК идёт напрямую.',
+    description:
+      'Точечный split-tunnel только для серверов лобби и рейдов. Остальной трафик ПК идёт напрямую.',
     featured: true,
     processes: ['UAGame.exe', 'ArenaBreakoutInfinite.exe'],
     presetRanges: ['43.174.251.0/24'],
     ignoreRanges: ['92.122.0.0/15'],
   },
   catalog: [],
+  pingChoices: [],
   settings: {
     activeGameId: 'abi',
     protocol: 'auto',
     selectedEndpoint: 'auto',
     activeProxyId: '',
-    subscriptionUrl: '',
     mimicSni: 'www.google.com',
     mtu: 1280,
     subnetPrefix: 24,
@@ -58,9 +59,10 @@ const fallbackState: DashboardState = {
     nodes: [],
     manualRanges: {},
     excludedRanges: {},
+    pingTargets: {},
   },
   activeProtocol: 'auto',
-  activeProtocolTitle: 'AmneziaWG 2.0 · QUIC (HTTP/3)',
+  activeProtocolTitle: 'Авто · WARP / MASQUE',
   activeNode: {
     endpoint: '',
     coloCode: 'AUTO',
@@ -73,34 +75,57 @@ const fallbackState: DashboardState = {
     score: 0,
   },
   routeMetrics: {
-    routerPingMs: 1,
+    routerPingMs: 0,
     hop1NodeMs: 0,
-    hop2GameMs: 0,
     boostedPingMs: 0,
     directPingMs: 0,
     jitterMs: 0,
     lossPct: 0,
-    targetServerIp: '43.174.251.100',
+    targetServerIp: '',
+    targetSource: '',
+    replies: 0,
+    measuredAt: 0,
   },
   tunnelStats: { rxBytes: 0, txBytes: 0, lastHandshakeSec: 0, connected: false },
   appliedRouteCount: 0,
   deferredRouteCount: 0,
   effectiveRoutes: [],
-  updateInfo: { available: false, currentVer: '5.0.0', latestVer: '5.0.0', downloadUrl: '', releaseUrl: '', notes: '' },
+  hasSubscription: false,
+  updateInfo: {
+    available: false,
+    currentVer: '5.1.0',
+    latestVer: '5.1.0',
+    downloadUrl: '',
+    releaseUrl: '',
+    notes: '',
+  },
   history: [],
-  radar: { gameRunning: false, activePids: [], etwActive: true, hits: [] },
+  radar: { gameRunning: false, activePids: [], etwActive: false, hits: [] },
   servers: [],
   logs: [],
 }
 
 function appMethod(name: string) {
-  return window.go?.main?.App?.[name]
+  const fn = window.go?.main?.App?.[name]
+  if (!fn && name !== 'GetState') throw new Error('Для этого действия откройте ABI Route в Windows')
+  return fn
 }
 
 export const Bridge = {
   async getState(): Promise<DashboardState> {
     const fn = appMethod('GetState')
-    return fn ? await fn() : fallbackState
+    if (fn) return fn()
+    if (!import.meta.env.DEV) throw new Error('Нет связи с ядром ABI Route. Перезапустите приложение.')
+    return { ...fallbackState, catalog: [fallbackState.activeGame] }
+  },
+  async testGamePing(): Promise<void> {
+    await appMethod('TestGamePing')!()
+  },
+  async setPingTarget(ip: string): Promise<DashboardState> {
+    return appMethod('SetPingTarget')!(ip)
+  },
+  async pickGameFile(): Promise<string> {
+    return appMethod('PickGameFile')!()
   },
   async selectGame(gameId: string): Promise<DashboardState> {
     const fn = appMethod('SelectGame')
@@ -136,7 +161,7 @@ export const Bridge = {
     raidProtection: boolean,
     autoFailover: boolean,
     autoLearn: boolean,
-    subnetPrefix: number
+    subnetPrefix: number,
   ): Promise<DashboardState> {
     const fn = appMethod('UpdateOptions')
     return fn
@@ -149,7 +174,7 @@ export const Bridge = {
     closeToTray: boolean,
     startWithWin: boolean,
     globalHotkey: boolean,
-    mtu: number
+    mtu: number,
   ): Promise<DashboardState> {
     const fn = appMethod('UpdateSystemPrefs')
     return fn ? await fn(autoBoost, autoStop, closeToTray, startWithWin, globalHotkey, mtu) : fallbackState
@@ -204,9 +229,7 @@ export const Bridge = {
   },
   async checkUpdatesNow(): Promise<UpdateInfo> {
     const fn = appMethod('CheckUpdatesNow')
-    return fn
-      ? await fn()
-      : { available: false, currentVer: '5.0.0', latestVer: '5.0.0', downloadUrl: '', releaseUrl: '', notes: '' }
+    return fn ? await fn() : fallbackState.updateInfo
   },
   async installUpdateNow(): Promise<void> {
     const fn = appMethod('InstallUpdateNow')

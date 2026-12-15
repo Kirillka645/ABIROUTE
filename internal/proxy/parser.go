@@ -17,26 +17,26 @@ import (
 )
 
 type ParsedOutbound struct {
-	Node       config.ProxyNode
-	UUID       string
-	Password   string
-	Method     string
-	Flow       string
-	Security   string // "none" | "tls" | "reality"
-	SNI        string
-	ALPN       []string
-	FP         string
-	PublicKey  string // Reality pbk
-	ShortID    string // Reality sid
-	Transport  string // "tcp" | "ws" | "grpc" | "httpupgrade"
-	Path       string
-	HostHeader string
+	Node        config.ProxyNode
+	UUID        string
+	Password    string
+	Method      string
+	Flow        string
+	Security    string // "none" | "tls" | "reality"
+	SNI         string
+	ALPN        []string
+	FP          string
+	PublicKey   string // Reality pbk
+	ShortID     string // Reality sid
+	Transport   string // "tcp" | "ws" | "grpc" | "httpupgrade"
+	Path        string
+	HostHeader  string
 	ServiceName string
-	ObfsType   string // Hysteria2 "salamander"
-	ObfsPass   string
-	Insecure   bool
-	UpMbps     int
-	DownMbps   int
+	ObfsType    string // Hysteria2 "salamander"
+	ObfsPass    string
+	Insecure    bool
+	UpMbps      int
+	DownMbps    int
 }
 
 func makeID(raw string) string {
@@ -149,21 +149,21 @@ func ParseURI(raw string, subURL string) (*ParsedOutbound, error) {
 			SubURL:  subURL,
 			Created: time.Now().Format("02.01.2006 15:04"),
 		},
-		Method:    ssMethod,
-		Password:  ssPass,
-		Flow:      q.Get("flow"),
-		Security:  strings.ToLower(q.Get("security")),
-		SNI:       firstNonEmpty(q.Get("sni"), q.Get("peer")),
-		FP:        firstNonEmpty(q.Get("fp"), "chrome"),
-		PublicKey: q.Get("pbk"),
-		ShortID:   q.Get("sid"),
-		Transport: strings.ToLower(firstNonEmpty(q.Get("type"), "tcp")),
-		Path:      q.Get("path"),
-		HostHeader: q.Get("host"),
+		Method:      ssMethod,
+		Password:    ssPass,
+		Flow:        q.Get("flow"),
+		Security:    strings.ToLower(q.Get("security")),
+		SNI:         firstNonEmpty(q.Get("sni"), q.Get("peer")),
+		FP:          firstNonEmpty(q.Get("fp"), "chrome"),
+		PublicKey:   q.Get("pbk"),
+		ShortID:     q.Get("sid"),
+		Transport:   strings.ToLower(firstNonEmpty(q.Get("type"), "tcp")),
+		Path:        q.Get("path"),
+		HostHeader:  q.Get("host"),
 		ServiceName: q.Get("serviceName"),
-		ObfsType:  q.Get("obfs"),
-		ObfsPass:  q.Get("obfs-password"),
-		Insecure:  q.Get("insecure") == "1" || strings.EqualFold(q.Get("insecure"), "true") || q.Get("allowInsecure") == "1",
+		ObfsType:    q.Get("obfs"),
+		ObfsPass:    q.Get("obfs-password"),
+		Insecure:    q.Get("insecure") == "1" || strings.EqualFold(q.Get("insecure"), "true") || q.Get("allowInsecure") == "1",
 	}
 	if alpn := q.Get("alpn"); alpn != "" {
 		for _, a := range strings.Split(alpn, ",") {
@@ -239,7 +239,7 @@ func FetchSubscription(ctx context.Context, subURL string) ([]config.ProxyNode, 
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "v2rayNG/1.9.5 ABI-Route/5.0")
+	req.Header.Set("User-Agent", "v2rayNG/1.9.5 ABI-Route/"+config.AppVersion)
 	cli := &http.Client{Timeout: 15 * time.Second}
 	resp, err := cli.Do(req)
 	if err != nil {
@@ -256,7 +256,8 @@ func FetchSubscription(ctx context.Context, subURL string) ([]config.ProxyNode, 
 	return ParseBatch(string(raw), subURL)
 }
 
-// MeasureNodeTCPPing measures quick TCP/UDP reachability RTT to the proxy host.
+// MeasureNodeTCPPing reports TCP connect time. Opening a UDP socket alone
+// yields no information about reachability, including for UDP-only nodes.
 func MeasureNodeTCPPing(host string, port int, bindIP string) int {
 	d := net.Dialer{Timeout: 1800 * time.Millisecond}
 	if bindIP != "" {
@@ -268,18 +269,7 @@ func MeasureNodeTCPPing(host string, port int, bindIP string) int {
 	c, err := d.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err == nil {
 		_ = c.Close()
-		return int(time.Since(t0).Milliseconds())
-	}
-	// Hysteria2 servers sometimes only open UDP 443; resolve DNS + fast ICMP/UDP fallback
-	t1 := time.Now()
-	uc, uerr := net.DialTimeout("udp", net.JoinHostPort(host, strconv.Itoa(port)), 1200*time.Millisecond)
-	if uerr == nil {
-		_ = uc.Close()
-		ms := int(time.Since(t1).Milliseconds())
-		if ms < 1 {
-			ms = 1
-		}
-		return ms
+		return max(1, int(time.Since(t0).Milliseconds()))
 	}
 	return 0
 }

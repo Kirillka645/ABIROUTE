@@ -1,10 +1,40 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestSnapshotIsIndependent(t *testing.T) {
+	s := &Store{data: DefaultSettings()}
+	s.data.Warp = &WarpAccount{IPv4: "172.16.0.2"}
+	s.data.CustomTunnel = &CustomTunnelConfig{S: map[string]int{"S1": 1}}
+	s.data.CustomGames = []CustomGame{{Processes: []string{"game.exe"}}}
+	s.data.SeenServers["abi"] = []SeenServer{{IP: "1.2.3.4"}}
+	copy := s.Get()
+	copy.Warp.IPv4 = ""
+	copy.CustomTunnel.S["S1"]++
+	copy.CustomGames[0].Processes[0] = "other.exe"
+	copy.SeenServers["abi"][0].IP = ""
+	if s.data.Warp.IPv4 == "" || s.data.CustomTunnel.S["S1"] != 1 || s.data.CustomGames[0].Processes[0] != "game.exe" || s.data.SeenServers["abi"][0].IP == "" {
+		t.Fatal("a snapshot modified stored data")
+	}
+}
+
+func BenchmarkSettingsSnapshot(b *testing.B) {
+	s := &Store{data: DefaultSettings()}
+	for i := range 100 {
+		s.data.Proxies = append(s.data.Proxies, ProxyNode{ID: fmt.Sprint(i), RawURI: strings.Repeat("x", 200)})
+	}
+	s.data.SeenServers["abi"] = make([]SeenServer, 35)
+	s.data.Nodes = make([]NodeInfo, 14)
+	for b.Loop() {
+		s.Get()
+	}
+}
 
 func TestLegacyPythonMigration(t *testing.T) {
 	tmp := t.TempDir()

@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	warpAPIHost           = "api.cloudflareclient.com"
+	warpAPIHost            = "api.cloudflareclient.com"
 	DefaultMasquePubKeyPEM = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n7SxI8tsW8OR1A5tv/zCzVbCRRh2t87/kxnP6lAy0lkr7qYwu+ox+k3dr6w==\n-----END PUBLIC KEY-----\n"
 )
 
@@ -240,17 +240,17 @@ func RegisterWireGuard(ctx context.Context) (*config.WarpAccount, error) {
 	_, _ = rand.Read(serialBytes)
 
 	body := map[string]any{
-		"key":          base64.StdEncoding.EncodeToString(pub),
-		"install_id":   "",
-		"fcm_token":    "",
-		"tos":          time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
-		"type":         "Android",
-		"model":        "PC",
+		"key":           base64.StdEncoding.EncodeToString(pub),
+		"install_id":    "",
+		"fcm_token":     "",
+		"tos":           time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
+		"type":          "Android",
+		"model":         "PC",
 		"serial_number": hex.EncodeToString(serialBytes),
-		"key_type":     "curve25519",
-		"tunnel_type":  "wireguard",
-		"locale":       "en_US",
-		"warp_enabled": true,
+		"key_type":      "curve25519",
+		"tunnel_type":   "wireguard",
+		"locale":        "en_US",
+		"warp_enabled":  true,
 	}
 
 	raw, err := doWarpRequest(ctx, http.MethodPost, "/reg", body, "")
@@ -271,6 +271,7 @@ func RegisterWireGuard(ctx context.Context) (*config.WarpAccount, error) {
 		PrivateKey:    base64.StdEncoding.EncodeToString(priv[:]),
 		PublicKey:     base64.StdEncoding.EncodeToString(pub),
 		PeerPublicKey: reg.Config.Peers[0].PublicKey,
+		Endpoint:      reg.Config.Peers[0].Endpoint.V4,
 		IPv4:          v4,
 		IPv6:          strings.Split(reg.Config.Interface.Addresses.V6, "/")[0],
 		DeviceID:      reg.ID,

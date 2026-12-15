@@ -37,7 +37,7 @@ func EnsureSingBoxBinary(ctx context.Context, onStatus func(msg string)) (string
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", "ABIRoute/5.0")
+	req.Header.Set("User-Agent", "ABIRoute/"+config.AppVersion)
 	cli := &http.Client{Timeout: 90 * time.Second}
 	resp, err := cli.Do(req)
 	if err != nil {
@@ -89,7 +89,7 @@ func resolveLatestSingBoxZip(ctx context.Context) string {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(cctx, http.MethodGet, "https://api.github.com/repos/SagerNet/sing-box/releases/latest", nil)
-	req.Header.Set("User-Agent", "ABIRoute/5.0")
+	req.Header.Set("User-Agent", "ABIRoute/"+config.AppVersion)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return fallbackSingBoxZipURL

@@ -20,8 +20,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	connectip "github.com/Diniboy1123/connect-ip-go"
+	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/yosida95/uritemplate/v3"
@@ -246,7 +246,35 @@ func ProbeMASQUE(ctx context.Context, acct *config.MasqueAccount, useHTTP2 bool,
 	return rtt, nil
 }
 
-func StartMASQUE(cfg MASQUEConfig) (*MASQUETunnel, error) {
+// HTTP/2 CONNECT keeps using the request context until the last packet. Stop
+// the dial timer on success, and only cancel the stream on tunnel shutdown.
+func dialWithTimeout(ctx context.Context, acct *config.MasqueAccount, useH2 bool, bindIP string) (*net.UDPConn, *http3.Transport, *connectip.Conn, context.CancelFunc, error) {
+	stream, cancel := context.WithCancel(ctx)
+	timer := time.AfterFunc(8*time.Second, cancel)
+	udp, h3, conn, err := dialMASQUEConn(stream, acct, useH2, bindIP)
+	if !timer.Stop() && err == nil {
+		err = context.DeadlineExceeded
+	}
+	if err != nil {
+		cancel()
+		closeMASQUE(udp, h3, conn)
+	}
+	return udp, h3, conn, cancel, err
+}
+
+func closeMASQUE(udp *net.UDPConn, h3 *http3.Transport, conn *connectip.Conn) {
+	if conn != nil {
+		_ = conn.Close()
+	}
+	if h3 != nil {
+		_ = h3.Close()
+	}
+	if udp != nil {
+		_ = udp.Close()
+	}
+}
+
+func StartMASQUE(startup context.Context, cfg MASQUEConfig) (*MASQUETunnel, error) {
 	if cfg.Account == nil || cfg.Account.PrivateKeyDERB64 == "" {
 		return nil, fmt.Errorf("профиль MASQUE не зарегистрирован")
 	}
@@ -274,22 +302,27 @@ func StartMASQUE(cfg MASQUEConfig) (*MASQUETunnel, error) {
 	if cfg.PhysNIC != nil {
 		bindIP = cfg.PhysNIC.IP
 	}
-	initCtx, initCancel := context.WithTimeout(context.Background(), 8*time.Second)
-	udpConn, h3Tr, ipConn, err := dialMASQUEConn(initCtx, cfg.Account, cfg.UseHTTP2, bindIP)
-	initCancel()
+	ctx, cancel := context.WithCancel(context.Background())
+	stop := context.AfterFunc(startup, cancel)
+	udpConn, h3Tr, ipConn, endStream, err := dialWithTimeout(ctx, cfg.Account, cfg.UseHTTP2, bindIP)
+	stop()
 	if err != nil {
+		cancel()
 		return nil, fmt.Errorf("не удалось подключиться к серверу MASQUE: %w", err)
+	}
+	ready := false
+	defer func() {
+		if !ready {
+			cancel()
+			closeMASQUE(udpConn, h3Tr, ipConn)
+		}
+	}()
+	if startup.Err() != nil {
+		return nil, startup.Err()
 	}
 
 	tunDev, err := tun.CreateTUN(InterfaceName, mtu)
 	if err != nil {
-		_ = ipConn.Close()
-		if h3Tr != nil {
-			_ = h3Tr.Close()
-		}
-		if udpConn != nil {
-			_ = udpConn.Close()
-		}
 		return nil, fmt.Errorf("не удалось создать адаптер Wintun: %w", err)
 	}
 	ifaceName, err := tunDev.Name()
@@ -300,16 +333,13 @@ func StartMASQUE(cfg MASQUEConfig) (*MASQUETunnel, error) {
 	cleanRoutes := netwin.NormalizePrefixes(cfg.Routes, epIP)
 	if err := netwin.ConfigureTunInterface(ifaceName, cfg.Account.IPv4, mtu); err != nil {
 		_ = tunDev.Close()
-		_ = ipConn.Close()
 		return nil, err
 	}
 	if err := netwin.SyncRoutes(ifaceName, epIP, cfg.PhysNIC, cleanRoutes, nil); err != nil {
 		_ = tunDev.Close()
-		_ = ipConn.Close()
 		return nil, err
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
 	mt := &MASQUETunnel{
 		ctx:        ctx,
 		cancel:     cancel,
@@ -321,24 +351,53 @@ func StartMASQUE(cfg MASQUEConfig) (*MASQUETunnel, error) {
 	}
 	mt.lastConnectTS.Store(time.Now().Unix())
 
-	go mt.supervise(cfg.Account, cfg.UseHTTP2, mtu, bindIP, udpConn, h3Tr, ipConn)
+	ready = true
+	go mt.supervise(cfg.Account, cfg.UseHTTP2, mtu, bindIP, udpConn, h3Tr, ipConn, endStream)
 	return mt, nil
 }
 
-func (m *MASQUETunnel) supervise(acct *config.MasqueAccount, useH2 bool, mtu int, bindIP string, initUDP *net.UDPConn, initH3 *http3.Transport, initIP *connectip.Conn) {
+func (m *MASQUETunnel) supervise(acct *config.MasqueAccount, useH2 bool, mtu int, bindIP string, initUDP *net.UDPConn, initH3 *http3.Transport, initIP *connectip.Conn, endStream context.CancelFunc) {
 	udpConn, h3Tr, ipConn := initUDP, initH3, initIP
-	var readMu sync.Mutex
+	// A single reader owns the TUN for its entire lifetime, including reconnects.
+	var current atomic.Pointer[connectip.Conn]
+	current.Store(ipConn)
+	go func() {
+		rawBuf := make([]byte, mtu+masqueHeadroom+128)
+		bufs, sizes := [][]byte{rawBuf[masqueHeadroom:]}, []int{0}
+		for m.ctx.Err() == nil {
+			if _, err := m.tunDev.Read(bufs, sizes, 0); err != nil {
+				m.cancel()
+				return
+			}
+			active := current.Load()
+			if active == nil || sizes[0] <= 0 {
+				continue
+			}
+			m.txBytes.Add(uint64(sizes[0]))
+			reply, err := active.WritePacketBuffer(rawBuf, masqueHeadroom, sizes[0])
+			if err != nil {
+				var ce *connectip.CloseError
+				if errors.As(err, &ce) {
+					_ = active.Close()
+				}
+				continue
+			}
+			if len(reply) > 0 {
+				_, _ = m.tunDev.Write([][]byte{reply}, 0)
+			}
+		}
+	}()
 
 	for {
 		if m.ctx.Err() != nil {
+			closeMASQUE(udpConn, h3Tr, ipConn)
 			return
 		}
 		if ipConn == nil {
-			dctx, dcancel := context.WithTimeout(m.ctx, 8*time.Second)
 			var err error
-			udpConn, h3Tr, ipConn, err = dialMASQUEConn(dctx, acct, useH2, bindIP)
-			dcancel()
+			udpConn, h3Tr, ipConn, endStream, err = dialWithTimeout(m.ctx, acct, useH2, bindIP)
 			if err != nil {
+				ipConn = nil
 				select {
 				case <-m.ctx.Done():
 					return
@@ -347,49 +406,11 @@ func (m *MASQUETunnel) supervise(acct *config.MasqueAccount, useH2 bool, mtu int
 				}
 			}
 			m.lastConnectTS.Store(time.Now().Unix())
+			current.Store(ipConn)
 		}
 
 		errCh := make(chan error, 2)
 		activeIP := ipConn
-
-		// TUN -> MASQUE outbound pump
-		go func() {
-			rawBuf := make([]byte, mtu+masqueHeadroom+128)
-			bufs := [][]byte{nil}
-			sizes := []int{0}
-			for {
-				if m.ctx.Err() != nil {
-					return
-				}
-				readMu.Lock()
-				bufs[0] = rawBuf[masqueHeadroom:]
-				sizes[0] = 0
-				_, err := m.tunDev.Read(bufs, sizes, 0)
-				n := sizes[0]
-				readMu.Unlock()
-				if err != nil {
-					errCh <- err
-					return
-				}
-				if n <= 0 {
-					continue
-				}
-				m.txBytes.Add(uint64(n))
-				icmpReply, err := activeIP.WritePacketBuffer(rawBuf, masqueHeadroom, n)
-				if err != nil {
-					var ce *connectip.CloseError
-					if errors.As(err, &ce) {
-						errCh <- err
-						return
-					}
-					continue
-				}
-				if len(icmpReply) > 0 {
-					out := [][]byte{icmpReply}
-					_, _ = m.tunDev.Write(out, 0)
-				}
-			}
-		}()
 
 		// MASQUE -> TUN inbound pump
 		go func() {
@@ -421,13 +442,10 @@ func (m *MASQUETunnel) supervise(acct *config.MasqueAccount, useH2 bool, mtu int
 		case <-errCh:
 		}
 
-		_ = activeIP.Close()
-		if h3Tr != nil {
-			_ = h3Tr.Close()
-		}
-		if udpConn != nil {
-			_ = udpConn.Close()
-		}
+		current.Store(nil)
+		m.lastConnectTS.Store(0)
+		endStream()
+		closeMASQUE(udpConn, h3Tr, activeIP)
 		ipConn, h3Tr, udpConn = nil, nil, nil
 
 		if m.ctx.Err() != nil {
@@ -444,6 +462,9 @@ func (m *MASQUETunnel) supervise(acct *config.MasqueAccount, useH2 bool, mtu int
 func (m *MASQUETunnel) UpdateRoutes(desiredPrefixes []string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.ctx.Err() != nil {
+		return net.ErrClosed
+	}
 	clean := netwin.NormalizePrefixes(desiredPrefixes, m.endpointIP)
 	if err := netwin.SyncRoutes(m.ifaceName, m.endpointIP, m.physNIC, clean, m.applied); err != nil {
 		return err
@@ -466,20 +487,18 @@ func (m *MASQUETunnel) Stats() Stats {
 		RxBytes:          m.rxBytes.Load(),
 		TxBytes:          m.txBytes.Load(),
 		LastHandshakeSec: ts,
-		Connected:        ts > 0,
+		Connected:        ts > 0 && m.ctx.Err() == nil,
 	}
 }
 
 func (m *MASQUETunnel) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.cancel != nil {
-		m.cancel()
-	}
+	m.cancel()
 	netwin.CleanupRoutes(m.ifaceName, m.endpointIP, m.applied)
+	m.applied = nil
 	if m.tunDev != nil {
 		_ = m.tunDev.Close()
-		m.tunDev = nil
 	}
 	return nil
 }

@@ -9,6 +9,13 @@ import (
 // NormalizePrefixes parses IPv4 CIDR ranges, collapses adjacent/overlapping subnets,
 // and splits out excludeIP/32 if it falls inside any game subnet so tunnel traffic never loops.
 func NormalizePrefixes(ranges []string, excludeIP string) []string {
+	if excludeIP == "" {
+		return SubtractPrefixes(ranges, nil)
+	}
+	return SubtractPrefixes(ranges, []string{excludeIP})
+}
+
+func parsePrefixes(ranges []string) []netip.Prefix {
 	var parsed []netip.Prefix
 	for _, raw := range ranges {
 		s := strings.TrimSpace(raw)
@@ -25,18 +32,27 @@ func NormalizePrefixes(ranges []string, excludeIP string) []string {
 		parsed = append(parsed, p.Masked())
 	}
 
-	collapsed := collapseIPv4(parsed)
+	return collapseIPv4(parsed)
+}
 
-	if exAddr, err := netip.ParseAddr(strings.TrimSpace(excludeIP)); err == nil && exAddr.Is4() {
-		var split []netip.Prefix
+// SubtractPrefixes removes the exact excluded ranges even when they fall
+// inside a larger preset or two learned networks have merged.
+func SubtractPrefixes(ranges, exclusions []string) []string {
+	collapsed := parsePrefixes(ranges)
+	for _, ex := range parsePrefixes(exclusions) {
+		split := make([]netip.Prefix, 0, len(collapsed))
 		for _, p := range collapsed {
-			if p.Contains(exAddr) {
-				split = append(split, excludeAddrFromPrefix(p, exAddr)...)
-			} else {
+			switch {
+			case !p.Overlaps(ex):
 				split = append(split, p)
+			case p.Bits() < ex.Bits():
+				split = append(split, excludeSubnet(p, ex)...)
 			}
 		}
-		collapsed = collapseIPv4(split)
+		collapsed = split
+	}
+	if len(exclusions) > 0 {
+		collapsed = collapseIPv4(collapsed)
 	}
 
 	out := make([]string, len(collapsed))
@@ -134,17 +150,11 @@ func collapseIPv4(in []netip.Prefix) []netip.Prefix {
 	return unique
 }
 
-func excludeAddrFromPrefix(p netip.Prefix, target netip.Addr) []netip.Prefix {
-	if !p.Contains(target) {
-		return []netip.Prefix{p}
-	}
-	if p.Bits() == 32 {
-		return nil
-	}
+func excludeSubnet(p, target netip.Prefix) []netip.Prefix {
 	var out []netip.Prefix
 	cur := p
-	tVal := ipv4ToUint32(target.As4())
-	for bits := cur.Bits(); bits < 32; bits++ {
+	tVal := ipv4ToUint32(target.Addr().As4())
+	for bits := cur.Bits(); bits < target.Bits(); bits++ {
 		nextBits := bits + 1
 		leftAddr := cur.Addr()
 		rightVal := ipv4ToUint32(leftAddr.As4()) | (uint32(1) << (32 - nextBits))

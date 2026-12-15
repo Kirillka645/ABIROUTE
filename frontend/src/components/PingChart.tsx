@@ -1,90 +1,70 @@
-import React from 'react'
 import type { PingSample } from '../types'
 
-interface Props {
-  samples: PingSample[]
-  boosted: boolean
-}
+const clock = (ts: number) => new Date(ts * 1000).toLocaleTimeString('ru-RU')
 
-export const PingChart: React.FC<Props> = ({ samples, boosted }) => {
-  if (!samples || samples.length < 2) {
+export function PingChart({ samples }: { samples: PingSample[] }) {
+  const values = samples.flatMap((p) => [p.boostedMs, p.directMs]).filter((v) => v > 0)
+  if (!values.length)
     return (
-      <div className="h-[146px] flex flex-col items-center justify-center rounded-xl bg-[#0d1015]/70 border border-white/[0.05] text-center px-6">
-        <div className="text-xs font-semibold text-[#a1acbd]">
-          {boosted ? 'Собираем первые точки телеметрии маршрута…' : 'График стабильности активируется сразу после запуска ускорения'}
-        </div>
-        <div className="text-[11px] text-[#7b8798] mt-1">
-          Сравнение пинга через туннель и прямого канала провайдера без разрыва соединения
-        </div>
+      <div className="blank graph-placeholder">
+        {samples.length ? 'Нет ответов ICMP для графика' : 'График появится после первого замера'}
       </div>
     )
-  }
-
-  const allVals: number[] = []
-  samples.forEach((s) => {
-    if (s.boostedMs > 0) allVals.push(s.boostedMs)
-    if (s.directMs > 0) allVals.push(s.directMs)
-  })
-  const minVal = Math.max(0, (allVals.length ? Math.min(...allVals) : 20) - 10)
-  const maxVal = Math.max(minVal + 25, (allVals.length ? Math.max(...allVals) : 80) + 10)
-  const midVal = Math.round((minVal + maxVal) / 2)
-
-  const xStart = 44
-  const xEnd = 452
-  const yTop = 22
-  const yBottom = 128
-
-  const toY = (v: number) => {
-    const ratio = (v - minVal) / Math.max(1, maxVal - minVal)
-    return yBottom - ratio * (yBottom - yTop)
-  }
-
-  const stepX = (xEnd - xStart) / Math.max(1, samples.length - 1)
-
-  const boostedPts: string[] = []
-  const directPts: string[] = []
-
-  samples.forEach((s, idx) => {
-    const x = xStart + idx * stepX
-    if (s.boostedMs > 0) boostedPts.push(`${x.toFixed(1)},${toY(s.boostedMs).toFixed(1)}`)
-    if (s.directMs > 0) directPts.push(`${x.toFixed(1)},${toY(s.directMs).toFixed(1)}`)
-  })
-
-  const areaPoints =
-    boostedPts.length >= 2
-      ? `${boostedPts.join(' ')} ${xEnd},${yBottom + 8} ${xStart},${yBottom + 8}`
-      : ''
-
+  const bottom = Math.max(0, Math.floor((Math.min(...values) - 5) / 10) * 10)
+  const top = Math.max(bottom + 20, Math.ceil((Math.max(...values) + 5) / 10) * 10)
+  const y = (v: number) => 120 - (104 * (v - bottom)) / (top - bottom)
+  const x = (i: number) => (samples.length === 1 ? 288 : 56 + (i * 488) / (samples.length - 1))
   return (
-    <svg width="100%" height="146" viewBox="0 0 460 146" fill="none">
-      <line x1="0" y1={yTop} x2="460" y2={yTop} stroke="rgba(255,255,255,0.05)" />
-      <line x1="0" y1={(yTop + yBottom) / 2} x2="460" y2={(yTop + yBottom) / 2} stroke="rgba(255,255,255,0.05)" />
-      <line x1="0" y1={yBottom} x2="460" y2={yBottom} stroke="rgba(255,255,255,0.05)" />
-
-      <text x="4" y={yTop - 4} fill="#7b8798" fontSize="10" className="font-mono-num">
-        {maxVal} мс
+    <svg className="ping-chart" viewBox="0 0 560 154" role="img" aria-label="История пинга в миллисекундах">
+      {[top, (top + bottom) / 2, bottom].map((v) => (
+        <g key={v}>
+          <path d={`M52 ${y(v)}H550`} stroke="#303c47" strokeDasharray="3 4" />
+          <text x="3" y={y(v) + 4}>
+            {v}
+          </text>
+        </g>
+      ))}
+      {(['directMs', 'boostedMs'] as const).map((k) => {
+        const path = samples
+          .map((p, i) => (!p[k] ? '' : `${samples[i - 1]?.[k] ? 'L' : 'M'}${x(i)} ${y(p[k])}`))
+          .join(' ')
+        const color = k === 'boostedMs' ? 'var(--green)' : '#9aafc8'
+        return (
+          <g key={k}>
+            <path
+              d={path}
+              stroke={color}
+              strokeWidth="2.3"
+              strokeDasharray={k === 'directMs' ? '6 4' : undefined}
+              fill="none"
+              strokeLinejoin="round"
+            />
+            {samples.map(
+              (p, i) =>
+                p[k] > 0 && (
+                  <circle
+                    key={i}
+                    cx={x(i)}
+                    cy={y(p[k])}
+                    r={!samples[i + 1]?.[k] || !samples[i - 1]?.[k] ? 3 : 1.5}
+                    fill={color}
+                  >
+                    <title>
+                      {clock(p.ts)} · {p[k]} мс
+                    </title>
+                  </circle>
+                ),
+            )}
+          </g>
+        )
+      })}
+      <text x="54" y="149">
+        {clock(samples[0].ts)}
       </text>
-      <text x="4" y={(yTop + yBottom) / 2 - 4} fill="#7b8798" fontSize="10" className="font-mono-num">
-        {midVal} мс
-      </text>
-      <text x="4" y={yBottom - 4} fill="#7b8798" fontSize="10" className="font-mono-num">
-        {minVal} мс
-      </text>
-
-      {directPts.length >= 2 && (
-        <polyline
-          points={directPts.join(' ')}
-          stroke="rgba(255,255,255,0.28)"
-          strokeWidth="1.75"
-          strokeDasharray="4 4"
-          fill="none"
-        />
-      )}
-
-      {areaPoints && <polygon points={areaPoints} fill="rgba(34,211,123,0.10)" />}
-
-      {boostedPts.length >= 2 && (
-        <polyline points={boostedPts.join(' ')} stroke="#22d37b" strokeWidth="2.5" fill="none" />
+      {samples.length > 1 && (
+        <text x="548" y="149" textAnchor="end">
+          {clock(samples[samples.length - 1].ts)}
+        </text>
       )}
     </svg>
   )

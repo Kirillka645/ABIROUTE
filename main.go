@@ -33,9 +33,9 @@ func main() {
 
 	app := NewApp(startMinimized)
 	err := wails.Run(&options.App{
-		Title:            "ABI Route 5.0 — Smart Game Booster",
-		Width:            1080,
-		Height:           690,
+		Title:            "ABI Route — Игровые маршруты",
+		Width:            1140,
+		Height:           750,
 		MinWidth:         740,
 		MinHeight:        500,
 		Frameless:        false,

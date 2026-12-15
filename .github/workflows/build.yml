@@ -1,4 +1,4 @@
-name: Build ABI Route 4.0
+name: Build ABI Route
 
 on:
   push:
@@ -51,7 +51,10 @@ jobs:
           }
 
       - name: Run Go Unit Tests
-        run: go test -v ./...
+        run: |
+          go vet ./...
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go test -v ./...
 
       - name: Build ABIRoute.exe
         shell: pwsh

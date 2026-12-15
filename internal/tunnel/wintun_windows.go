@@ -15,11 +15,11 @@ import (
 var embeddedWintunDLL []byte
 
 var wintunOnce sync.Once
+var wintunErr error
 
 // EnsureWintunDLL extracts the WHQL-signed wintun.dll next to the executable (or System32 fallback)
 // so golang.zx2c4.com/wintun finds it via LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32.
 func EnsureWintunDLL() error {
-	var outErr error
 	wintunOnce.Do(func() {
 		if len(embeddedWintunDLL) == 0 {
 			return
@@ -42,9 +42,9 @@ func EnsureWintunDLL() error {
 		if st, err := os.Stat(sysDll); err == nil && st.Size() > 100_000 {
 			return
 		}
-		outErr = os.WriteFile(sysDll, embeddedWintunDLL, 0o644)
+		wintunErr = os.WriteFile(sysDll, embeddedWintunDLL, 0o644)
 	})
-	return outErr
+	return wintunErr
 }
 
 func setSysProcHide(cmd *exec.Cmd) {

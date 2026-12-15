@@ -12,42 +12,42 @@ import (
 )
 
 const (
-	wmApp              = 0x8000
-	wmTrayCallback     = wmApp + 1
-	wmSyncHotkey       = wmApp + 2
-	wmQuitLoop         = 0x0012 // WM_QUIT
-	wmCommand          = 0x0111
-	wmHotkey           = 0x0312
-	wmLButtonUp        = 0x0202
-	wmLButtonDblClk    = 0x0203
-	wmRButtonUp        = 0x0205
+	wmApp           = 0x8000
+	wmTrayCallback  = wmApp + 1
+	wmSyncHotkey    = wmApp + 2
+	wmQuitLoop      = 0x0012 // WM_QUIT
+	wmCommand       = 0x0111
+	wmHotkey        = 0x0312
+	wmLButtonUp     = 0x0202
+	wmLButtonDblClk = 0x0203
+	wmRButtonUp     = 0x0205
 
-	nimAdd             = 0x00000000
-	nimModify          = 0x00000001
-	nimDelete          = 0x00000002
-	nifMessage         = 0x00000001
-	nifIcon            = 0x00000002
-	nifTip             = 0x00000004
+	nimAdd     = 0x00000000
+	nimModify  = 0x00000001
+	nimDelete  = 0x00000002
+	nifMessage = 0x00000001
+	nifIcon    = 0x00000002
+	nifTip     = 0x00000004
 
-	mfString           = 0x00000000
-	mfSeparator        = 0x00000800
-	tpmRightButton     = 0x0002
-	tpmReturnCmd       = 0x0100
-	tpmBottomAlign     = 0x0020
+	mfString       = 0x00000000
+	mfSeparator    = 0x00000800
+	tpmRightButton = 0x0002
+	tpmReturnCmd   = 0x0100
+	tpmBottomAlign = 0x0020
 
-	modAltNoRepeat     = 0x4001 // MOD_ALT | MOD_NOREPEAT
-	vkF9               = 0x78
-	hotkeyID           = 9001
+	modAltNoRepeat = 0x4001 // MOD_ALT | MOD_NOREPEAT
+	vkF9           = 0x78
+	hotkeyID       = 9001
 
-	cmdOpen            = 1001
-	cmdToggleBoost     = 1002
-	cmdQuit            = 1003
+	cmdOpen        = 1001
+	cmdToggleBoost = 1002
+	cmdQuit        = 1003
 )
 
 var (
-	modUser32Tray          = windows.NewLazySystemDLL("user32.dll")
-	modShell32Tray         = windows.NewLazySystemDLL("shell32.dll")
-	modKernel32Tray        = windows.NewLazySystemDLL("kernel32.dll")
+	modUser32Tray   = windows.NewLazySystemDLL("user32.dll")
+	modShell32Tray  = windows.NewLazySystemDLL("shell32.dll")
+	modKernel32Tray = windows.NewLazySystemDLL("kernel32.dll")
 
 	procGetModuleHandleW   = modKernel32Tray.NewProc("GetModuleHandleW")
 	procBeep               = modKernel32Tray.NewProc("Beep")
@@ -136,7 +136,7 @@ func getWndProc() uintptr {
 func NewManager(cb Callbacks, initialHotkey bool) *Manager {
 	m := &Manager{
 		cb:            cb,
-		tooltip:       "ABI Route 5.0 — Готов к ускорению",
+		tooltip:       "ABI Route — Готов к ускорению",
 		hotkeyEnabled: initialHotkey,
 		readyCh:       make(chan struct{}),
 	}
@@ -322,6 +322,10 @@ func (m *Manager) UpdateState(boosted bool, tooltip string) {
 
 func (m *Manager) SetHotkeyEnabled(enabled bool) {
 	m.mu.Lock()
+	if m.hotkeyEnabled == enabled {
+		m.mu.Unlock()
+		return
+	}
 	m.hotkeyEnabled = enabled
 	hwnd := m.hwnd
 	m.mu.Unlock()

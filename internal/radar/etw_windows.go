@@ -30,26 +30,26 @@ var guidABIRouteSession = windows.GUID{
 }
 
 const (
-	etwSessionName               = "ABIRouteKernelNetTrace"
-	wnodeFlagTracedGuid          = 0x00020000
-	eventTraceRealTimeMode       = 0x00000100
-	processTraceModeRealTime     = 0x00000100
-	processTraceModeEventRecord  = 0x10000000
-	eventControlCodeEnable       = 1
-	eventControlCodeDisable      = 0
-	eventTraceControlStop        = 1
-	traceLevelInformation        = 4
-	keywordKernelNetworkIPv4     = 0x10 // KERNEL_NETWORK_KEYWORD_IPV4
+	etwSessionName              = "ABIRouteKernelNetTrace"
+	wnodeFlagTracedGuid         = 0x00020000
+	eventTraceRealTimeMode      = 0x00000100
+	processTraceModeRealTime    = 0x00000100
+	processTraceModeEventRecord = 0x10000000
+	eventControlCodeEnable      = 1
+	eventControlCodeDisable     = 0
+	eventTraceControlStop       = 1
+	traceLevelInformation       = 4
+	keywordKernelNetworkIPv4    = 0x10 // KERNEL_NETWORK_KEYWORD_IPV4
 )
 
 var (
-	modAdvapi32          = windows.NewLazySystemDLL("advapi32.dll")
-	procStartTraceW      = modAdvapi32.NewProc("StartTraceW")
-	procControlTraceW    = modAdvapi32.NewProc("ControlTraceW")
-	procEnableTraceEx2   = modAdvapi32.NewProc("EnableTraceEx2")
-	procOpenTraceW       = modAdvapi32.NewProc("OpenTraceW")
-	procProcessTrace     = modAdvapi32.NewProc("ProcessTrace")
-	procCloseTrace       = modAdvapi32.NewProc("CloseTrace")
+	modAdvapi32        = windows.NewLazySystemDLL("advapi32.dll")
+	procStartTraceW    = modAdvapi32.NewProc("StartTraceW")
+	procControlTraceW  = modAdvapi32.NewProc("ControlTraceW")
+	procEnableTraceEx2 = modAdvapi32.NewProc("EnableTraceEx2")
+	procOpenTraceW     = modAdvapi32.NewProc("OpenTraceW")
+	procProcessTrace   = modAdvapi32.NewProc("ProcessTrace")
+	procCloseTrace     = modAdvapi32.NewProc("CloseTrace")
 
 	globalETWCallbackOnce sync.Once
 	globalETWCallbackPtr  uintptr
@@ -59,13 +59,13 @@ var (
 
 func getETWCallback() uintptr {
 	globalETWCallbackOnce.Do(func() {
-		globalETWCallbackPtr = syscall.NewCallback(func(recPtr uintptr) uintptr {
-			if recPtr == 0 {
+		globalETWCallbackPtr = syscall.NewCallback(func(recPtr unsafe.Pointer) uintptr {
+			if recPtr == nil {
 				return 0
 			}
 			// Verified x64 EVENT_RECORD offsets:
 			// ProcessId = 12, ProviderId = 24, Id = 40, UserDataLength = 86, UserData = 96
-			rec := unsafe.Slice((*byte)(unsafe.Pointer(recPtr)), 112)
+			rec := unsafe.Slice((*byte)(recPtr), 112)
 			eventID := binary.LittleEndian.Uint16(rec[40:42])
 			// Kernel-Network IPv4 outbound events:
 			// 10 = TcpIpSendIPV4, 12 = TcpIpConnectIPV4, 42 = UdpIpSendIPV4, 43 = UdpIpRecvIPV4
@@ -81,14 +81,14 @@ func getETWCallback() uintptr {
 
 			hdrPID := binary.LittleEndian.Uint32(rec[12:16])
 			dataLen := binary.LittleEndian.Uint16(rec[86:88])
-			userDataPtr := *(*uintptr)(unsafe.Pointer(&rec[96]))
-			if userDataPtr == 0 || dataLen < 20 {
+			userDataPtr := *(**byte)(unsafe.Pointer(&rec[96]))
+			if userDataPtr == nil || dataLen < 20 {
 				return 0
 			}
 
 			// Microsoft-Windows-Kernel-Network IPv4 template:
 			// [0:4] PID (uint32 LE), [4:8] size (uint32 LE), [8:12] daddr (IPv4), [12:16] saddr (IPv4), [16:18] dport (BE), [18:20] sport (BE)
-			payload := unsafe.Slice((*byte)(unsafe.Pointer(userDataPtr)), dataLen)
+			payload := unsafe.Slice(userDataPtr, dataLen)
 			pid := binary.LittleEndian.Uint32(payload[0:4])
 			if pid == 0 {
 				pid = hdrPID
@@ -100,7 +100,7 @@ func getETWCallback() uintptr {
 			dport := int(binary.BigEndian.Uint16(payload[16:18]))
 
 			// For inbound event 43 (UdpIpRecvIPV4), saddr is remote server if daddr is local
-			if !netwin.IsPublicIPv4(dstAddr) {
+			if eventID == 43 {
 				var srcBytes [4]byte
 				copy(srcBytes[:], payload[12:16])
 				srcAddr := netip.AddrFrom4(srcBytes)
@@ -110,6 +110,9 @@ func getETWCallback() uintptr {
 				} else {
 					return 0
 				}
+			}
+			if !netwin.IsPublicIPv4(dstAddr) {
+				return 0
 			}
 
 			globalETWConsumerMu.RLock()
@@ -136,12 +139,12 @@ func makeTraceProperties() ([]byte, *uint16) {
 	// EVENT_TRACE_PROPERTIES on amd64 = 120 bytes
 	totalSize := 120 + nameBytes + 16
 	buf := make([]byte, totalSize)
-	binary.LittleEndian.PutUint32(buf[0:4], uint32(totalSize))                 // Wnode.BufferSize
-	*(*windows.GUID)(unsafe.Pointer(&buf[24])) = guidABIRouteSession           // Wnode.Guid
-	binary.LittleEndian.PutUint32(buf[40:44], 1)                               // Wnode.ClientContext = QPC
-	binary.LittleEndian.PutUint32(buf[44:48], wnodeFlagTracedGuid)             // Wnode.Flags
-	binary.LittleEndian.PutUint32(buf[64:68], eventTraceRealTimeMode)          // LogFileMode
-	binary.LittleEndian.PutUint32(buf[116:120], 120)                           // LoggerNameOffset
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(totalSize))        // Wnode.BufferSize
+	*(*windows.GUID)(unsafe.Pointer(&buf[24])) = guidABIRouteSession  // Wnode.Guid
+	binary.LittleEndian.PutUint32(buf[40:44], 1)                      // Wnode.ClientContext = QPC
+	binary.LittleEndian.PutUint32(buf[44:48], wnodeFlagTracedGuid)    // Wnode.Flags
+	binary.LittleEndian.PutUint32(buf[64:68], eventTraceRealTimeMode) // LogFileMode
+	binary.LittleEndian.PutUint32(buf[116:120], 120)                  // LoggerNameOffset
 
 	dstName := unsafe.Slice((*uint16)(unsafe.Pointer(&buf[120])), len(nameUTF16))
 	copy(dstName, nameUTF16)

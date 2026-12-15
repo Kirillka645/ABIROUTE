@@ -4,6 +4,8 @@ package radar
 
 type Tracker struct{}
 
+func (t *Tracker) ResetHits() {}
+
 func NewTracker(onNewServer func(hit EndpointHit), onGameToggle func(running bool)) *Tracker {
 	return &Tracker{}
 }

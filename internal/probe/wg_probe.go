@@ -1,20 +1,14 @@
 package probe
 
 import (
-	"abiroute/internal/config"
 	"abiroute/internal/obf"
-	"abiroute/internal/warp"
-	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"hash"
-	"math"
 	"net"
-	"sort"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -29,18 +23,6 @@ var (
 	wgLabelMac1    = []byte("mac1----")
 	taiLastNano    atomic.Int64
 )
-
-var warpScanIPs = []string{
-	"162.159.192.1", "162.159.192.2", "162.159.192.5", "162.159.192.7", "162.159.192.9", "162.159.192.10",
-	"162.159.193.1", "162.159.193.3", "162.159.193.5", "162.159.193.10",
-	"162.159.195.1", "162.159.195.4", "162.159.195.8",
-	"188.114.96.1", "188.114.96.3", "188.114.97.1", "188.114.97.4", "188.114.98.1", "188.114.99.1",
-}
-
-var warpScanPorts = []int{
-	2408, 500, 1701, 4500, 878, 894, 854, 939, 7559,
-	859, 864, 880, 890, 908, 928, 942, 968, 987, 1070, 1180, 2371, 3476, 4177,
-}
 
 func b2Hash(parts ...[]byte) []byte {
 	h, _ := blake2s.New256(nil)
@@ -505,153 +487,4 @@ func (s *ProbeSession) QueryColo(timeout time.Duration) string {
 		}
 	}
 	return ""
-}
-
-// ScanNodes concurrently scans ~430 Cloudflare WARP endpoints with real obfuscation,
-// then refines the top 12 with real in-tunnel ICMP data verification and Cloudflare city lookup.
-func ScanNodes(ctx context.Context, acct *config.WarpAccount, prof obf.Profile, bindLocalIP string, progress func(done, total int)) ([]config.NodeInfo, error) {
-	if acct == nil || acct.PrivateKey == "" {
-		return nil, fmt.Errorf("профиль WARP не создан")
-	}
-
-	var candidates []string
-	for _, ip := range warpScanIPs {
-		for _, port := range warpScanPorts {
-			candidates = append(candidates, fmt.Sprintf("%s:%d", ip, port))
-		}
-	}
-	total := len(candidates)
-
-	type hsHit struct {
-		ep string
-		ms float64
-	}
-	var (
-		mu   sync.Mutex
-		hits []hsHit
-		done atomic.Int32
-	)
-
-	sem := make(chan struct{}, 48)
-	var wg sync.WaitGroup
-	for _, ep := range candidates {
-		if ctx.Err() != nil {
-			break
-		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(endpoint string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			if ctx.Err() != nil {
-				return
-			}
-			sess, err := NewProbeSession(acct.PrivateKey, acct.PeerPublicKey, "", acct.IPv4, endpoint, prof, bindLocalIP)
-			if err == nil {
-				ms, err := sess.Handshake(1100 * time.Millisecond)
-				sess.Close()
-				if err == nil {
-					mu.Lock()
-					hits = append(hits, hsHit{ep: endpoint, ms: ms})
-					mu.Unlock()
-				}
-			}
-			cur := int(done.Add(1))
-			if progress != nil && (cur%12 == 0 || cur == total) {
-				progress(cur, total)
-			}
-		}(ep)
-	}
-	wg.Wait()
-
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if len(hits) == 0 {
-		return nil, nil
-	}
-
-	sort.Slice(hits, func(i, j int) bool { return hits[i].ms < hits[j].ms })
-	// Pick diverse IPs first among fastest endpoints
-	var shortlist []hsHit
-	seenIP := map[string]int{}
-	for _, h := range hits {
-		host, _, _ := net.SplitHostPort(h.ep)
-		if seenIP[host] < 2 {
-			shortlist = append(shortlist, h)
-			seenIP[host]++
-		}
-		if len(shortlist) >= 14 {
-			break
-		}
-	}
-
-	var nodes []config.NodeInfo
-	var rwg sync.WaitGroup
-	for _, h := range shortlist {
-		rwg.Add(1)
-		go func(cand hsHit) {
-			defer rwg.Done()
-			if ctx.Err() != nil {
-				return
-			}
-			sess, err := NewProbeSession(acct.PrivateKey, acct.PeerPublicKey, "", acct.IPv4, cand.ep, prof, bindLocalIP)
-			if err != nil {
-				return
-			}
-			defer sess.Close()
-			hsMs, err := sess.Handshake(1400 * time.Millisecond)
-			if err != nil {
-				return
-			}
-
-			var rtts []float64
-			const probes = 4
-			for p := uint16(1); p <= probes; p++ {
-				if ms, err := sess.PingICMP("1.1.1.1", p, 900*time.Millisecond); err == nil {
-					rtts = append(rtts, ms)
-				}
-			}
-			if len(rtts) == 0 {
-				return // Handshake passed, but ISP dropped WireGuard transport packets!
-			}
-
-			coloRaw := sess.QueryColo(700 * time.Millisecond)
-			code, city, country := warp.LookupColo(coloRaw)
-
-			sort.Float64s(rtts)
-			med := rtts[len(rtts)/2]
-			var mean float64
-			for _, v := range rtts {
-				mean += v
-			}
-			mean /= float64(len(rtts))
-			var variance float64
-			for _, v := range rtts {
-				d := v - mean
-				variance += d * d
-			}
-			jitter := math.Sqrt(variance / float64(len(rtts)))
-			loss := int(math.Round(float64(probes-len(rtts)) * 100.0 / float64(probes)))
-			score := int(math.Round(med + 1.5*jitter + float64(5*loss)))
-
-			mu.Lock()
-			nodes = append(nodes, config.NodeInfo{
-				Endpoint:     cand.ep,
-				ColoCode:     code,
-				City:         city,
-				Country:      country,
-				HandshakeMs:  int(math.Round(hsMs)),
-				TunnelPingMs: int(math.Round(med)),
-				JitterMs:     int(math.Round(jitter)),
-				LossPct:      loss,
-				Score:        score,
-			})
-			mu.Unlock()
-		}(h)
-	}
-	rwg.Wait()
-
-	sort.Slice(nodes, func(i, j int) bool { return nodes[i].Score < nodes[j].Score })
-	return nodes, nil
 }

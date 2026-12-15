@@ -4,7 +4,7 @@ cd /d "%~dp0"
 
 echo === [1/4] Checking Go and Node.js ===
 where go >nul 2>nul || (
-  echo [!] Go 1.24+ not found. Install from https://go.dev/dl/
+  echo [!] Go 1.26.1+ not found. Install from https://go.dev/dl/
   pause
   exit /b 1
 )
@@ -16,7 +16,7 @@ where npm >nul 2>nul || (
 
 echo === [2/4] Building React + Tailwind UI ===
 pushd frontend
-call npm install --no-audit --no-fund
+call npm ci --no-audit --no-fund
 if errorlevel 1 ( popd & goto fail )
 call npm run build
 if errorlevel 1 ( popd & goto fail )

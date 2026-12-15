@@ -37,6 +37,7 @@ func NewApp(startMinimized bool) *App {
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	a.eng.Start()
 	st := a.store.Get()
 
 	a.trayMgr = tray.NewManager(tray.Callbacks{
@@ -121,6 +122,21 @@ func (a *App) StopBoost() engine.DashboardState {
 
 func (a *App) ScanEndpoints() error {
 	return a.eng.ScanEndpoints()
+}
+
+func (a *App) TestGamePing() error {
+	return a.eng.TestGamePing()
+}
+
+func (a *App) SetPingTarget(ip string) (engine.DashboardState, error) {
+	return a.eng.SetPingTarget(ip)
+}
+
+func (a *App) PickGameFile() (string, error) {
+	return wailsRuntime.OpenFileDialog(a.ctx, wailsRuntime.OpenDialogOptions{
+		Title:   "Выберите игру или её лаунчер",
+		Filters: []wailsRuntime.FileFilter{{DisplayName: "Приложения Windows (*.exe)", Pattern: "*.exe"}},
+	})
 }
 
 func (a *App) CancelOperation() {

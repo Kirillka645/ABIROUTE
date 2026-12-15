@@ -106,5 +106,5 @@ func LookupColo(raw string) (code, city, country string) {
 			return letters, "Узел " + letters, "Cloudflare"
 		}
 	}
-	return "CF", "Узел Cloudflare", "Европа"
+	return "CF", "Узел Cloudflare", "Регион неизвестен"
 }

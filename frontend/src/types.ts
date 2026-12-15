@@ -24,6 +24,9 @@ export interface NodeInfo {
   jitterMs: number
   lossPct: number
   score: number
+  gamePingMs?: number
+  targetIp?: string
+  checkedAt?: number
 }
 
 export interface ProxyNode {
@@ -32,20 +35,12 @@ export interface ProxyNode {
   scheme: string
   server: string
   port: number
-  rawUri: string
   pingMs: number
-  subUrl?: string
   created: string
 }
 
 export interface WarpAccount {
-  privateKey: string
-  publicKey: string
-  peerPublicKey: string
   ipv4: string
-  ipv6: string
-  deviceId: string
-  license?: string
   warpPlus?: boolean
   created: string
   source: string
@@ -64,7 +59,6 @@ export interface Settings {
   protocol: string
   selectedEndpoint: string
   activeProxyId: string
-  subscriptionUrl: string
   mimicSni: string
   mtu: number
   subnetPrefix: number
@@ -85,17 +79,20 @@ export interface Settings {
   nodes: NodeInfo[]
   manualRanges: Record<string, string[]>
   excludedRanges: Record<string, string[]>
+  pingTargets: Record<string, string>
 }
 
 export interface RouteMetrics {
   routerPingMs: number
   hop1NodeMs: number
-  hop2GameMs: number
   boostedPingMs: number
   directPingMs: number
   jitterMs: number
   lossPct: number
   targetServerIp: string
+  targetSource: string
+  replies: number
+  measuredAt: number
 }
 
 export interface TunnelStats {
@@ -156,6 +153,7 @@ export interface LogEntry {
 }
 
 export interface DashboardState {
+  pingChoices: string[]
   version: string
   isAdmin: boolean
   status: 'idle' | 'connecting' | 'boosted' | 'scanning' | string
@@ -174,6 +172,7 @@ export interface DashboardState {
   deferredRouteCount: number
   effectiveRoutes: string[]
   updateInfo: UpdateInfo
+  hasSubscription: boolean
   history: PingSample[]
   radar: RadarSnapshot
   servers: SeenServer[]

@@ -49,6 +49,8 @@ export const AddGameModal: React.FC<{
         <div className="flex flex-col gap-1">
           <label className="text-xs font-semibold text-[#a1acbd]">Название</label>
           <input
+            autoFocus
+            aria-label="Название игры"
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="Например: Deadlock или Discord Voice"
@@ -57,8 +59,35 @@ export const AddGameModal: React.FC<{
         </div>
 
         <div className="flex flex-col gap-1">
-          <label className="text-xs font-semibold text-[#a1acbd]">Процессы (.exe или полный путь к игре)</label>
+          <div className="flex items-center justify-between">
+            <label htmlFor="game-exes" className="text-xs font-semibold text-[#a1acbd]">
+              Процессы или путь к игре
+            </label>
+            <button
+              type="button"
+              className="link"
+              onClick={async () => {
+                try {
+                  const path = await Bridge.pickGameFile()
+                  if (!path) return
+                  setExes(path)
+                  if (!name.trim())
+                    setName(
+                      path
+                        .split(/[\\/]/)
+                        .pop()
+                        ?.replace(/\.exe$/i, '') || '',
+                    )
+                } catch (error) {
+                  setErr(String(error))
+                }
+              }}
+            >
+              Выбрать .exe
+            </button>
+          </div>
           <input
+            id="game-exes"
             value={exes}
             onChange={(e) => setExes(e.target.value)}
             placeholder="project8.exe, Discord.exe"
@@ -67,7 +96,9 @@ export const AddGameModal: React.FC<{
         </div>
 
         <div className="flex flex-col gap-1">
-          <label className="text-xs font-semibold text-[#a1acbd]">Известные IP-диапазоны (необязательно)</label>
+          <label className="text-xs font-semibold text-[#a1acbd]">
+            Известные IP-диапазоны (необязательно)
+          </label>
           <textarea
             rows={2}
             value={subnets}
@@ -77,7 +108,11 @@ export const AddGameModal: React.FC<{
           />
         </div>
 
-        {err && <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2">{err}</div>}
+        {err && (
+          <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2">
+            {err}
+          </div>
+        )}
 
         <div className="flex items-center justify-end gap-2 pt-1">
           <button
@@ -153,9 +188,11 @@ export const ImportModal: React.FC<{
             <h3 className="text-base font-bold text-[#f3f6fa]">Универсальный импорт ключей и подписок</h3>
             <p className="text-xs text-[#a1acbd] mt-1">
               Поддерживаются <span className="font-mono-num text-[#22d37b]">vless://</span>,{' '}
-              <span className="font-mono-num text-[#22d37b]">hy2://</span>, <span className="font-mono-num">trojan://</span>,{' '}
-              <span className="font-mono-num">ss://</span>, подписки <span className="font-mono-num">https://</span>, ссылки{' '}
-              <span className="font-mono-num">vpn://</span> и файлы <span className="font-mono-num">.conf</span>.
+              <span className="font-mono-num text-[#22d37b]">hy2://</span>,{' '}
+              <span className="font-mono-num">trojan://</span>, <span className="font-mono-num">ss://</span>,
+              подписки <span className="font-mono-num">https://</span>, ссылки{' '}
+              <span className="font-mono-num">vpn://</span> и файлы{' '}
+              <span className="font-mono-num">.conf</span>.
             </p>
           </div>
           <button
@@ -178,17 +215,25 @@ export const ImportModal: React.FC<{
         </div>
 
         <div className="flex flex-col gap-1">
-          <label className="text-xs font-semibold text-[#a1acbd]">Ключи, ссылка подписки или текст конфига</label>
+          <label className="text-xs font-semibold text-[#a1acbd]">
+            Ключи, ссылка подписки или текст конфига
+          </label>
           <textarea
             rows={5}
             value={text}
             onChange={(e) => setText(e.target.value)}
-            placeholder={'vless://...\nhy2://...\nhttps://sub.example.com/api/v1/client/subscribe?token=...\nили [Interface] / vpn://...'}
+            placeholder={
+              'vless://...\nhy2://...\nhttps://sub.example.com/api/v1/client/subscribe?token=...\nили [Interface] / vpn://...'
+            }
             className="px-3 py-2 rounded-xl bg-[#0d1015] border border-white/[0.1] text-xs text-[#f3f6fa] font-mono-num outline-none focus:border-[#22d37b] resize-none"
           />
         </div>
 
-        {err && <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2">{err}</div>}
+        {err && (
+          <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2">
+            {err}
+          </div>
+        )}
 
         <div className="flex items-center justify-end gap-2 pt-1">
           <button
@@ -222,18 +267,35 @@ export const RouteEditorModal: React.FC<{
   const [manual, setManual] = useState(() => (initialManual || []).join('\n'))
   const [excl, setExcl] = useState(() => (initialExcluded || []).join('\n'))
 
-  React.useEffect(() => {
-    setManual((initialManual || []).join('\n'))
-    setExcl((initialExcluded || []).join('\n'))
-  }, [open, initialManual, initialExcluded])
+  const [err, setErr] = useState('')
 
   if (!open) return null
 
   const save = async (e: React.FormEvent) => {
     e.preventDefault()
-    const next = await Bridge.saveManualRoutes(manual, excl)
-    onSaved(next)
-    onClose()
+    const invalid = `${manual}\n${excl}`.split(/[\s,;]+/).find((value) => {
+      if (!value) return false
+      const [ip, prefix = '32', extra] = value.split('/')
+      const bytes = ip.split('.')
+      return (
+        extra !== undefined ||
+        !/^\d{1,2}$/.test(prefix) ||
+        +prefix > 32 ||
+        +prefix === 0 ||
+        bytes.length !== 4 ||
+        bytes.some((b) => !/^(0|[1-9]\d{0,2})$/.test(b) || +b > 255)
+      )
+    })
+    if (invalid) {
+      setErr(`Проверьте адрес «${invalid}». Нужен IPv4 или подсеть от /1 до /32.`)
+      return
+    }
+    try {
+      onSaved(await Bridge.saveManualRoutes(manual, excl))
+      onClose()
+    } catch (error) {
+      setErr(String(error))
+    }
   }
 
   const resetLearned = async () => {
@@ -281,24 +343,22 @@ export const RouteEditorModal: React.FC<{
               rows={5}
               value={excl}
               onChange={(e) => setExcl(e.target.value)}
-              placeholder={'92.122.0.0/15\nCDN или лаунчер'}
+              placeholder={'92.122.0.0/15\n43.174.251.15'}
               className="px-3 py-2 rounded-xl bg-[#0d1015] border border-white/[0.1] text-xs text-[#f3f6fa] font-mono-num outline-none focus:border-[#22d37b] resize-none"
             />
           </div>
         </div>
 
+        {err && (
+          <div role="alert" className="text-xs text-red-300 break-all">
+            {err}
+          </div>
+        )}
         <div className="flex items-center justify-end gap-2 pt-1">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 rounded-xl text-xs font-semibold bg-[#19202b] hover:bg-[#202938] border border-white/[0.1] cursor-pointer"
-          >
+          <button type="button" onClick={onClose} className="btn">
             Отмена
           </button>
-          <button
-            type="submit"
-            className="px-5 py-2 rounded-xl text-xs font-bold bg-[#22d37b] hover:bg-[#3ae08e] text-[#061b10] cursor-pointer"
-          >
+          <button type="submit" className="btn primary">
             Сохранить маршруты
           </button>
         </div>

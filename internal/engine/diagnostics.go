@@ -6,10 +6,12 @@ import (
 	"abiroute/internal/netwin"
 	"abiroute/internal/obf"
 	"abiroute/internal/probe"
+	"abiroute/internal/proxy"
 	"abiroute/internal/tunnel"
 	"abiroute/internal/warp"
 	"context"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -29,10 +31,20 @@ type DiagReport struct {
 
 // RunDiagnostics runs the 5-step GearUP-style network & DPI self-check.
 func (e *Engine) RunDiagnostics() DiagReport {
+	// Serialize with connection attempts. On an active tunnel inspect the
+	// existing transport instead of opening a competing session with its key.
+	op, done, err := e.beginOp("", "")
+	if err != nil {
+		return DiagReport{Recommendation: err.Error()}
+	}
+	defer done()
+	e.mu.Lock()
+	tun, title := e.tun, e.activeTitle
+	e.mu.Unlock()
 	st := e.store.Get()
 	game := games.FindGame(st.ActiveGameID, st.CustomGames)
 	steps := make([]DiagStep, 0, 5)
-	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+	ctx, cancel := context.WithTimeout(op, 18*time.Second)
 	defer cancel()
 
 	// Step 1: Local Router & NIC
@@ -61,6 +73,8 @@ func (e *Engine) RunDiagnostics() DiagReport {
 			if gwPing.MedianMs > 15 || gwPing.LossPct > 0 {
 				gwStatus = "warn"
 			}
+		} else {
+			gwStatus, gwDetail = "warn", "Шлюз не ответил на ICMP"
 		}
 	}
 	steps = append(steps, DiagStep{
@@ -71,7 +85,8 @@ func (e *Engine) RunDiagnostics() DiagReport {
 	})
 
 	// Step 2: WARP Profile & DPI Obfuscation
-	if st.Warp == nil && st.CustomTunnel == nil {
+	useWarp := st.Protocol == "auto" || strings.HasPrefix(st.Protocol, "awg_")
+	if tun == nil && useWarp && st.Warp == nil {
 		acct, err := warp.RegisterWireGuard(ctx)
 		if err != nil {
 			steps = append(steps, DiagStep{
@@ -82,73 +97,84 @@ func (e *Engine) RunDiagnostics() DiagReport {
 			})
 			return DiagReport{
 				OverallOK:      false,
-				Summary:        "Провайдер блокирует регистрацию WARP даже через DoH.",
-				Recommendation: "Импортируйте готовый файл .conf или ключ vpn:// на вкладке «Узлы и обход DPI».",
+				Summary:        "Регистрация WARP не удалась.",
+				Recommendation: "Проверьте соединение или импортируйте профиль на вкладке «Узлы и прокси».",
 				Steps:          steps,
 			}
 		}
 		_ = e.store.Update(func(s *config.Settings) { s.Warp = acct })
 		st = e.store.Get()
 	}
-	steps = append(steps, DiagStep{
-		Step:   2,
-		Title:  "Профиль и обход DPI",
-		Status: "ok",
-		Detail: fmt.Sprintf("Ключ активен · режим %s", protocolLabel(st.Protocol, st)),
-	})
+	if title == "" {
+		title = protocolLabel(st.Protocol, st)
+	}
+	steps = append(steps, DiagStep{2, "Профиль", "ok", title})
 
 	// Step 3: Cloudflare Edge Node Reachability (AWG QUIC vs MASQUE :443)
 	nodeOK := false
-	nodeDetail := ""
-	if st.Warp != nil {
-		ep := "162.159.195.4:878"
-		if len(st.Nodes) > 0 {
-			ep = st.Nodes[0].Endpoint
+	nodeDetail := "Узел не ответил. Проверьте настройки подключения"
+	switch {
+	case tun != nil:
+		nodeOK = tun.Stats().Connected
+		if nodeOK {
+			nodeDetail = "Туннель запущен. Проверка без переподключения"
 		}
-		prof := obf.BuildProfile("awg_quic", st.MimicSNI)
-		if sess, err := probe.NewProbeSession(st.Warp.PrivateKey, st.Warp.PeerPublicKey, "", st.Warp.IPv4, ep, prof, bindIP); err == nil {
-			if _, err := sess.Handshake(1400 * time.Millisecond); err == nil {
-				if ms, err := sess.PingICMP("1.1.1.1", 1, 1000*time.Millisecond); err == nil {
-					colo := sess.QueryColo(700 * time.Millisecond)
-					code, city, _ := warp.LookupColo(colo)
-					nodeOK = true
-					nodeDetail = fmt.Sprintf("%s (%s) · %.0f мс по QUIC I1", city, code, ms)
-				}
-			}
-			sess.Close()
+	case useWarp:
+		mode := st.Protocol
+		if mode == "auto" {
+			mode = "awg_quic"
 		}
-	}
-	if !nodeOK && st.Masque != nil {
-		if ms, err := tunnel.ProbeMASQUE(ctx, st.Masque, false, bindIP); err == nil {
+		nodes, err := probe.CheckRoutes(ctx, st, obf.BuildProfile(mode, st.MimicSNI), bindIP, probe.RouteCheck{Pinned: st.SelectedEndpoint})
+		if err == nil && len(nodes) > 0 {
 			nodeOK = true
-			nodeDetail = fmt.Sprintf("MASQUE HTTP/3 (:443) · %d мс", ms)
+			nodeDetail = fmt.Sprintf("%s · до 1.1.1.1 через узел %d мс", nodes[0].City, nodes[0].TunnelPingMs)
+		}
+	case st.Protocol == "proxy":
+		nodeDetail = "Выберите свой прокси"
+		for _, p := range st.Proxies {
+			if p.ID != st.ActiveProxyID {
+				continue
+			}
+			nodeDetail = "Нет ответа на TCP"
+			if p.Scheme == "hysteria2" {
+				nodeDetail = "Проверка UDP доступна при подключении"
+				break
+			}
+			if ms := proxy.MeasureNodeTCPPing(p.Server, p.Port, bindIP); ms > 0 {
+				nodeOK = true
+				nodeDetail = fmt.Sprintf("Соединение TCP · %d мс", ms)
+			}
+			break
+		}
+	case st.Protocol == "custom":
+		nodeDetail = "Для проверки своего сервера запустите ускорение"
+	case st.Masque == nil:
+		nodeDetail = "Профиль MASQUE будет создан при подключении"
+	}
+	if tun == nil && !nodeOK && st.Masque != nil && (strings.HasPrefix(st.Protocol, "masque_") || (st.Protocol == "auto" && st.SelectedEndpoint == "auto")) {
+		if ms, err := tunnel.ProbeMASQUE(ctx, st.Masque, st.Protocol == "masque_h2", bindIP); err == nil {
+			nodeOK = true
+			nodeDetail = fmt.Sprintf("Подключение MASQUE · %d мс", ms)
 		}
 	}
+	nodeStatus := "warn"
 	if nodeOK {
-		steps = append(steps, DiagStep{
-			Step:   3,
-			Title:  "Узел Cloudflare",
-			Status: "ok",
-			Detail: nodeDetail,
-		})
-	} else {
-		steps = append(steps, DiagStep{
-			Step:   3,
-			Title:  "Узел Cloudflare",
-			Status: "warn",
-			Detail: "Требуется сканирование узлов или переключение на MASQUE :443",
-		})
+		nodeStatus = "ok"
 	}
+	steps = append(steps, DiagStep{3, "Узел маршрута", nodeStatus, nodeDetail})
 
 	// Step 4: Wintun & Admin Readiness
 	if netwin.IsAdmin() {
-		_ = tunnel.EnsureWintunDLL()
-		steps = append(steps, DiagStep{
-			Step:   4,
-			Title:  "Драйвер Wintun и права",
-			Status: "ok",
-			Detail: "Права администратора есть · WHQL wintun.dll готов",
-		})
+		if err := tunnel.EnsureWintunDLL(); err != nil {
+			steps = append(steps, DiagStep{4, "Драйвер Wintun", "fail", err.Error()})
+		} else {
+			steps = append(steps, DiagStep{
+				Step:   4,
+				Title:  "Драйвер Wintun и права",
+				Status: "ok",
+				Detail: "Права администратора есть · WHQL wintun.dll готов",
+			})
+		}
 	} else {
 		steps = append(steps, DiagStep{
 			Step:   4,
@@ -159,11 +185,10 @@ func (e *Engine) RunDiagnostics() DiagReport {
 	}
 
 	// Step 5: Game Server Reachability
-	target := "1.1.1.1"
-	if len(game.VerifyTargets) > 0 {
-		target = game.VerifyTargets[0]
-	}
-	if gp := probe.MeasureDirect(target, 443, bindIP, 2); gp != nil {
+	target, _ := e.gameTarget(st, game, e.desiredRoutesForGame(st, game))
+	if target == "" || ctx.Err() != nil {
+		steps = append(steps, DiagStep{5, "Игровой адрес", "warn", "Нет измерений до игровой цели"})
+	} else if gp := probe.MeasureDirect(target, 0, bindIP, 2); gp != nil {
 		steps = append(steps, DiagStep{
 			Step:   5,
 			Title:  "Серверы " + game.ShortCode,
@@ -175,16 +200,24 @@ func (e *Engine) RunDiagnostics() DiagReport {
 			Step:   5,
 			Title:  "Серверы " + game.ShortCode,
 			Status: "warn",
-			Detail: fmt.Sprintf("Прямой доступ к %s ограничен — требуется туннель", target),
+			Detail: fmt.Sprintf("Нет ответа ICMP от %s. Сервер может фильтровать запросы", target),
 		})
 	}
 
-	overall := netwin.IsAdmin() && nodeOK
-	rec := "Все проверки пройдены — нажмите «Ускорить в 1 клик»."
-	if !netwin.IsAdmin() {
+	overall := true
+	for _, step := range steps {
+		if step.Status != "ok" {
+			overall = false
+		}
+	}
+	rec := "Все проверки пройдены."
+	if op.Err() != nil {
+		rec = "Проверка отменена"
+		overall = false
+	} else if !netwin.IsAdmin() {
 		rec = "Перезапустите ABI Route от имени администратора."
-	} else if !nodeOK {
-		rec = "Нажмите «Ускорить в 1 клик» в режиме «Авто» — программа сама переберёт узлы и MASQUE :443."
+	} else if !overall {
+		rec = "Проверьте отмеченные этапы ниже."
 	}
 
 	e.log("info", "Самодиагностика завершена: "+rec)

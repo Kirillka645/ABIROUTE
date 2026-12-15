@@ -5,24 +5,28 @@ package netwin
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os/exec"
+	"slices"
 	"strings"
 	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
 
 const createNoWindow = 0x08000000
 
 var (
-	modShell32             = windows.NewLazySystemDLL("shell32.dll")
-	procIsUserAnAdmin      = modShell32.NewProc("IsUserAnAdmin")
-	modIphlpapi            = windows.NewLazySystemDLL("iphlpapi.dll")
-	procGetIpForwardTable  = modIphlpapi.NewProc("GetIpForwardTable")
-	procGetInterfaceInfo   = modIphlpapi.NewProc("GetAdaptersInfo")
+	modShell32            = windows.NewLazySystemDLL("shell32.dll")
+	procIsUserAnAdmin     = modShell32.NewProc("IsUserAnAdmin")
+	modIphlpapi           = windows.NewLazySystemDLL("iphlpapi.dll")
+	procGetIpForwardTable = modIphlpapi.NewProc("GetIpForwardTable")
+	procGetInterfaceInfo  = modIphlpapi.NewProc("GetAdaptersInfo")
 )
 
 type PhysicalNIC struct {
@@ -206,51 +210,95 @@ func ConfigureTunInterface(ifaceName, ipv4 string, mtu int) error {
 	return nil
 }
 
-// SyncRoutes ensures endpointIP/32 is pinned to the physical gateway and exact desiredPrefixes route via ifaceName.
-func SyncRoutes(ifaceName, endpointIP string, phys *PhysicalNIC, desiredPrefixes []string, prevPrefixes []string) error {
-	// 1. Pin tunnel server IP to physical NIC gateway so encrypted UDP/QUIC packets never enter Wintun
-	if ep := net.ParseIP(strings.TrimSpace(endpointIP)); ep != nil && ep.To4() != nil && phys != nil && phys.Gateway != "" && phys.IfIndex != 0 {
-		_, _ = runHidden("route", "delete", ep.To4().String(), "mask", "255.255.255.255")
-		_, _ = runHidden("route", "add", ep.To4().String(), "mask", "255.255.255.255",
-			phys.Gateway, "metric", "1", "if", fmt.Sprintf("%d", phys.IfIndex))
+// All three tunnel runners subtract the endpoint before installing routes.
+// Keep the system's original route to it, including any existing host route.
+func SyncRoutes(ifaceName, endpointIP string, _ *PhysicalNIC, desired, previous []string) error {
+	if slices.Equal(desired, previous) {
+		return nil
 	}
+	if InPrefixes(endpointIP, desired) {
+		return fmt.Errorf("адрес узла попал в туннель")
+	}
+	iface, err := net.InterfaceByName(ifaceName)
+	if err != nil {
+		return err
+	}
+	luid, err := winipcfg.LUIDFromIndex(uint32(iface.Index))
+	if err != nil {
+		return err
+	}
+	return syncOnLink(luid, desired, previous)
+}
 
-	desiredSet := make(map[string]struct{}, len(desiredPrefixes))
-	for _, p := range desiredPrefixes {
-		desiredSet[p] = struct{}{}
-	}
-	prevSet := make(map[string]struct{}, len(prevPrefixes))
-	for _, p := range prevPrefixes {
-		prevSet[p] = struct{}{}
-	}
+type routeInterface interface {
+	AddRoute(netip.Prefix, netip.Addr, uint32) error
+	DeleteRoute(netip.Prefix, netip.Addr) error
+}
 
-	// Remove stale routes
-	for oldP := range prevSet {
-		if _, keep := desiredSet[oldP]; !keep {
-			_, _ = runHidden("netsh", "interface", "ipv4", "delete", "route",
-				fmt.Sprintf("prefix=%s", oldP), fmt.Sprintf("interface=%s", ifaceName), "store=active")
+// Add before removing so a prefix merge never briefly drops game traffic.
+func syncOnLink(iface routeInterface, desired, previous []string) (err error) {
+	via := netip.IPv4Unspecified()
+	var added, deleted []netip.Prefix
+	defer func() {
+		if err == nil {
+			return
 		}
+		for _, p := range deleted {
+			err = errors.Join(err, iface.AddRoute(p, via, 1))
+		}
+		for _, p := range added {
+			err = errors.Join(err, iface.DeleteRoute(p, via))
+		}
+	}()
+	keep := make(map[string]bool, len(previous))
+	for _, raw := range previous {
+		keep[raw] = true
 	}
-
-	// Add newly learned or preset routes
-	for _, newP := range desiredPrefixes {
-		if _, already := prevSet[newP]; already {
+	for _, raw := range desired {
+		if keep[raw] {
+			delete(keep, raw)
 			continue
 		}
-		_, _ = runHidden("netsh", "interface", "ipv4", "add", "route",
-			fmt.Sprintf("prefix=%s", newP), fmt.Sprintf("interface=%s", ifaceName),
-			"nexthop=0.0.0.0", "metric=1", "store=active")
+		p, parseErr := netip.ParsePrefix(raw)
+		if parseErr != nil {
+			return parseErr
+		}
+		if addErr := iface.AddRoute(p, via, 1); addErr != nil {
+			return fmt.Errorf("добавление маршрута %s: %w", p, addErr)
+		}
+		added = append(added, p)
+	}
+	for raw := range keep {
+		p, parseErr := netip.ParsePrefix(raw)
+		if parseErr != nil {
+			return parseErr
+		}
+		if delErr := iface.DeleteRoute(p, via); delErr != nil {
+			if errors.Is(delErr, windows.ERROR_NOT_FOUND) {
+				continue
+			}
+			return fmt.Errorf("удаление маршрута %s: %w", p, delErr)
+		}
+		deleted = append(deleted, p)
 	}
 	return nil
 }
 
-// CleanupRoutes removes pinned endpoint and Wintun routes when stopping the tunnel.
-func CleanupRoutes(ifaceName, endpointIP string, prefixes []string) {
-	if ep := net.ParseIP(strings.TrimSpace(endpointIP)); ep != nil && ep.To4() != nil {
-		_, _ = runHidden("route", "delete", ep.To4().String(), "mask", "255.255.255.255")
+func CleanupRoutes(ifaceName, _ string, prefixes []string) {
+	if len(prefixes) == 0 {
+		return
 	}
-	for _, p := range prefixes {
-		_, _ = runHidden("netsh", "interface", "ipv4", "delete", "route",
-			fmt.Sprintf("prefix=%s", p), fmt.Sprintf("interface=%s", ifaceName), "store=active")
+	iface, err := net.InterfaceByName(ifaceName)
+	if err != nil {
+		return
+	}
+	luid, err := winipcfg.LUIDFromIndex(uint32(iface.Index))
+	if err != nil {
+		return
+	}
+	for _, raw := range prefixes {
+		if p, err := netip.ParsePrefix(raw); err == nil {
+			_ = luid.DeleteRoute(p, netip.IPv4Unspecified())
+		}
 	}
 }

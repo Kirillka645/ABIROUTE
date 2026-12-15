@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -212,22 +213,32 @@ func buildAWGUAPI(privHex, peerHex, pskHex, endpoint string, cfg AWGConfig, rout
 func (t *AWGTunnel) UpdateRoutes(desiredPrefixes []string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.dev == nil {
+		return net.ErrClosed
+	}
 	clean := netwin.NormalizePrefixes(desiredPrefixes, t.endpointIP)
+	if slices.Equal(clean, t.applied) {
+		return nil
+	}
+	if err := t.setAllowedIPs(clean); err != nil {
+		return err
+	}
+	if err := netwin.SyncRoutes(t.ifaceName, t.endpointIP, t.physNIC, clean, t.applied); err != nil {
+		_ = t.setAllowedIPs(t.applied)
+		return err
+	}
+	t.applied = clean
+	return nil
+}
 
+func (t *AWGTunnel) setAllowedIPs(clean []string) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "public_key=%s\n", t.peerHex)
 	b.WriteString("replace_allowed_ips=true\n")
 	for _, r := range clean {
 		fmt.Fprintf(&b, "allowed_ip=%s\n", r)
 	}
-	if err := t.dev.IpcSet(b.String()); err != nil {
-		return err
-	}
-	if err := netwin.SyncRoutes(t.ifaceName, t.endpointIP, t.physNIC, clean, t.applied); err != nil {
-		return err
-	}
-	t.applied = clean
-	return nil
+	return t.dev.IpcSet(b.String())
 }
 
 func (t *AWGTunnel) AppliedRoutes() []string {
@@ -239,6 +250,8 @@ func (t *AWGTunnel) AppliedRoutes() []string {
 }
 
 func (t *AWGTunnel) Stats() Stats {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	var st Stats
 	if t.dev == nil {
 		return st
@@ -269,6 +282,7 @@ func (t *AWGTunnel) Close() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	netwin.CleanupRoutes(t.ifaceName, t.endpointIP, t.applied)
+	t.applied = nil
 	if t.dev != nil {
 		t.dev.Close()
 		t.dev = nil

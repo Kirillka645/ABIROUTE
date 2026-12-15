@@ -5,9 +5,8 @@ package probe
 import (
 	"encoding/binary"
 	"fmt"
-	"math"
 	"net"
-	"sort"
+	"strconv"
 	"time"
 	"unsafe"
 
@@ -15,10 +14,10 @@ import (
 )
 
 var (
-	modIphlp              = windows.NewLazySystemDLL("iphlpapi.dll")
-	procIcmpCreateFile    = modIphlp.NewProc("IcmpCreateFile")
-	procIcmpCloseHandle   = modIphlp.NewProc("IcmpCloseHandle")
-	procIcmpSendEcho2Ex   = modIphlp.NewProc("IcmpSendEcho2Ex")
+	modIphlp            = windows.NewLazySystemDLL("iphlpapi.dll")
+	procIcmpCreateFile  = modIphlp.NewProc("IcmpCreateFile")
+	procIcmpCloseHandle = modIphlp.NewProc("IcmpCloseHandle")
+	procIcmpSendEcho2Ex = modIphlp.NewProc("IcmpSendEcho2Ex")
 )
 
 type icmpEchoReply32 struct {
@@ -39,15 +38,7 @@ func ipv4Uint32LE(ip net.IP) uint32 {
 	return binary.LittleEndian.Uint32(v4)
 }
 
-type PingStats struct {
-	MedianMs int    `json:"medianMs"`
-	JitterMs int    `json:"jitterMs"`
-	LossPct  int    `json:"lossPct"`
-	Method   string `json:"method"`
-}
-
-// DirectPingOne sends a single Win32 ICMP Echo (bound to srcLocalIP if non-empty to bypass Wintun)
-// and falls back to a bound TCP handshake if ICMP is filtered on the target host.
+// Only use a TCP fallback when the caller explicitly requested a TCP port.
 func DirectPingOne(targetIP string, tcpPort int, srcLocalIP string, timeout time.Duration) (float64, string, error) {
 	dst := net.ParseIP(targetIP).To4()
 	if dst == nil {
@@ -55,9 +46,11 @@ func DirectPingOne(targetIP string, tcpPort int, srcLocalIP string, timeout time
 	}
 	var src uint32
 	if srcLocalIP != "" {
-		if sip := net.ParseIP(srcLocalIP).To4(); sip != nil {
-			src = ipv4Uint32LE(sip)
+		sip := net.ParseIP(srcLocalIP).To4()
+		if sip == nil {
+			return 0, "", fmt.Errorf("invalid source IPv4")
 		}
+		src = ipv4Uint32LE(sip)
 	}
 
 	h, _, _ := procIcmpCreateFile.Call()
@@ -75,7 +68,7 @@ func DirectPingOne(targetIP string, tcpPort int, srcLocalIP string, timeout time
 			0,
 			0,
 			0,
-			 uintptr(src),
+			uintptr(src),
 			uintptr(ipv4Uint32LE(dst)),
 			uintptr(unsafe.Pointer(&payload[0])),
 			uintptr(len(payload)),
@@ -96,12 +89,7 @@ func DirectPingOne(targetIP string, tcpPort int, srcLocalIP string, timeout time
 		}
 	}
 
-	// Fallback: bound TCP connect to game port or 443/80 (only for direct NIC path, never through Cloudflare WARP)
-	ports := []int{443, 80}
 	if tcpPort > 0 {
-		ports = append([]int{tcpPort}, ports...)
-	}
-	for _, p := range ports {
 		dialer := net.Dialer{Timeout: timeout}
 		if srcLocalIP != "" {
 			if sip := net.ParseIP(srcLocalIP).To4(); sip != nil {
@@ -109,10 +97,10 @@ func DirectPingOne(targetIP string, tcpPort int, srcLocalIP string, timeout time
 			}
 		}
 		t0 := time.Now()
-		conn, err := dialer.Dial("tcp4", fmt.Sprintf("%s:%d", dst.String(), p))
+		conn, err := dialer.Dial("tcp4", net.JoinHostPort(dst.String(), strconv.Itoa(tcpPort)))
 		if err == nil {
 			_ = conn.Close()
-			return float64(time.Since(t0).Microseconds()) / 1000.0, fmt.Sprintf("TCP:%d", p), nil
+			return float64(time.Since(t0).Microseconds()) / 1000.0, fmt.Sprintf("TCP:%d", tcpPort), nil
 		}
 	}
 
@@ -136,29 +124,5 @@ func MeasureDirect(targetIP string, tcpPort int, srcLocalIP string, count int) *
 			time.Sleep(60 * time.Millisecond)
 		}
 	}
-	if len(vals) == 0 {
-		return nil
-	}
-	sort.Float64s(vals)
-	med := vals[len(vals)/2]
-	var mean float64
-	for _, v := range vals {
-		mean += v
-	}
-	mean /= float64(len(vals))
-	var variance float64
-	for _, v := range vals {
-		d := v - mean
-		variance += d * d
-	}
-	jitter := 0.0
-	if len(vals) > 1 {
-		jitter = math.Sqrt(variance / float64(len(vals)))
-	}
-	return &PingStats{
-		MedianMs: int(math.Round(med)),
-		JitterMs: int(math.Round(jitter)),
-		LossPct:  int(math.Round(float64(count-len(vals)) * 100.0 / float64(count))),
-		Method:   method,
-	}
+	return summarize(vals, count, method)
 }

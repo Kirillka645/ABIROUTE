@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -32,12 +33,14 @@ type PingSample struct {
 type RouteMetrics struct {
 	RouterPingMs   int    `json:"routerPingMs"`
 	Hop1NodeMs     int    `json:"hop1NodeMs"`
-	Hop2GameMs     int    `json:"hop2GameMs"`
 	BoostedPingMs  int    `json:"boostedPingMs"`
 	DirectPingMs   int    `json:"directPingMs"`
 	JitterMs       int    `json:"jitterMs"`
 	LossPct        int    `json:"lossPct"`
 	TargetServerIP string `json:"targetServerIp"`
+	TargetSource   string `json:"targetSource"`
+	Replies        int    `json:"replies"`
+	MeasuredAt     int64  `json:"measuredAt"`
 }
 
 type LogEntry struct {
@@ -47,57 +50,65 @@ type LogEntry struct {
 }
 
 type DashboardState struct {
-	Version             string               `json:"version"`
-	IsAdmin             bool                 `json:"isAdmin"`
-	Status              string               `json:"status"`
-	StatusText          string               `json:"statusText"`
-	Busy                bool                 `json:"busy"`
-	StartedAt           int64                `json:"startedAt"`
-	ActiveGame          games.GameProfile    `json:"activeGame"`
-	Catalog             []games.GameProfile  `json:"catalog"`
-	Settings            config.Settings      `json:"settings"`
-	ActiveProtocol      string               `json:"activeProtocol"`
-	ActiveProtocolTitle string               `json:"activeProtocolTitle"`
-	ActiveNode          config.NodeInfo      `json:"activeNode"`
-	RouteMetrics        RouteMetrics         `json:"routeMetrics"`
-	TunnelStats         tunnel.Stats         `json:"tunnelStats"`
-	AppliedRouteCount   int                  `json:"appliedRouteCount"`
-	DeferredRouteCount  int                  `json:"deferredRouteCount"`
-	EffectiveRoutes     []string             `json:"effectiveRoutes"`
-	UpdateInfo          updater.UpdateInfo   `json:"updateInfo"`
-	History             []PingSample         `json:"history"`
-	Radar               radar.Snapshot       `json:"radar"`
-	Servers             []config.SeenServer  `json:"servers"`
-	Logs                []LogEntry           `json:"logs"`
+	PingChoices         []string            `json:"pingChoices"`
+	Version             string              `json:"version"`
+	IsAdmin             bool                `json:"isAdmin"`
+	Status              string              `json:"status"`
+	StatusText          string              `json:"statusText"`
+	Busy                bool                `json:"busy"`
+	StartedAt           int64               `json:"startedAt"`
+	ActiveGame          games.GameProfile   `json:"activeGame"`
+	Catalog             []games.GameProfile `json:"catalog"`
+	Settings            config.Settings     `json:"settings"`
+	ActiveProtocol      string              `json:"activeProtocol"`
+	ActiveProtocolTitle string              `json:"activeProtocolTitle"`
+	ActiveNode          config.NodeInfo     `json:"activeNode"`
+	RouteMetrics        RouteMetrics        `json:"routeMetrics"`
+	TunnelStats         tunnel.Stats        `json:"tunnelStats"`
+	AppliedRouteCount   int                 `json:"appliedRouteCount"`
+	DeferredRouteCount  int                 `json:"deferredRouteCount"`
+	EffectiveRoutes     []string            `json:"effectiveRoutes"`
+	UpdateInfo          updater.UpdateInfo  `json:"updateInfo"`
+	HasSubscription     bool                `json:"hasSubscription"`
+	History             []PingSample        `json:"history"`
+	Radar               radar.Snapshot      `json:"radar"`
+	Servers             []config.SeenServer `json:"servers"`
+	Logs                []LogEntry          `json:"logs"`
 }
 
 type Engine struct {
-	mu          sync.Mutex
-	store       *config.Store
-	onEvent     func(topic string, payload any)
-	onTraySync  func(boosted bool, tooltip string, hotkey bool)
-	tun         tunnel.Runner
-	radar       *radar.Tracker
-	opCancel    context.CancelFunc
-	busy        bool
-	status      string
-	statusText  string
-	startedAt   int64
-	activeProto string
-	activeNode  config.NodeInfo
-	metrics     RouteMetrics
-	updateInfo  updater.UpdateInfo
-	history     []PingSample
-	deferred    []string
-	logs        []LogEntry
-	healthFails int
-	stopBg      chan struct{}
+	metricEpoch  uint64
+	mu           sync.Mutex
+	routeMu      sync.Mutex
+	shutdownOnce sync.Once
+	opDone       chan struct{}
+	generation   uint64
+	measuring    tunnel.Runner
+	activeTitle  string
+	lastRx       uint64
+	started      bool
+	store        *config.Store
+	onEvent      func(topic string, payload any)
+	onTraySync   func(boosted bool, tooltip string, hotkey bool)
+	tun          tunnel.Runner
+	radar        *radar.Tracker
+	opCancel     context.CancelFunc
+	busy         bool
+	status       string
+	statusText   string
+	startedAt    int64
+	activeProto  string
+	activeNode   config.NodeInfo
+	metrics      RouteMetrics
+	updateInfo   updater.UpdateInfo
+	history      []PingSample
+	deferred     []string
+	logs         []LogEntry
+	healthFails  int
+	stopBg       chan struct{}
 }
 
 func New(store *config.Store, onEvent func(topic string, payload any)) *Engine {
-	// Crash-safe cleanup of any orphaned child processes / firewall rules
-	tunnel.CleanupStaleSingBox()
-
 	e := &Engine{
 		store:      store,
 		onEvent:    onEvent,
@@ -109,8 +120,21 @@ func New(store *config.Store, onEvent func(topic string, payload any)) *Engine {
 		stopBg:     make(chan struct{}),
 	}
 	e.radar = radar.NewTracker(e.handleDiscoveredServer, e.handleGameToggle)
+	return e
+}
 
-	st := store.Get()
+// Start is called after Wails has a context. Tests and --selftest must not
+// change startup settings, touch firewall rules or start system monitoring.
+func (e *Engine) Start() {
+	e.mu.Lock()
+	if e.started {
+		e.mu.Unlock()
+		return
+	}
+	e.started = true
+	e.mu.Unlock()
+	tunnel.CleanupStaleSingBox()
+	st := e.store.Get()
 	_ = blocker.SyncFirewallBlocks(st.BlockedIPs)
 	_ = syswin.SetAutoStart(st.StartWithWindows)
 
@@ -118,7 +142,7 @@ func New(store *config.Store, onEvent func(topic string, payload any)) *Engine {
 	e.radar.SetTargetProcesses(game.Processes, "")
 	e.radar.Start()
 
-	e.log("info", fmt.Sprintf("ABI Route %s готов. Ядро Wintun + VLESS/HY2 + ETW-радар активны.", config.AppVersion))
+	e.log("info", fmt.Sprintf("ABI Route %s готов к работе.", config.AppVersion))
 	if !netwin.IsAdmin() {
 		e.log("warn", "Программа запущена без прав администратора — для работы Wintun и блокировщика пинга запустите от имени администратора.")
 	}
@@ -131,10 +155,9 @@ func New(store *config.Store, onEvent func(topic string, payload any)) *Engine {
 		e.mu.Unlock()
 		if info.Available {
 			e.log("info", fmt.Sprintf("Доступно обновление ABI Route v%s на GitHub!", info.LatestVer))
-			e.pushState()
 		}
+		e.pushState()
 	}()
-	return e
 }
 
 func (e *Engine) SetTrayHook(fn func(boosted bool, tooltip string, hotkey bool)) {
@@ -155,39 +178,43 @@ func (e *Engine) syncTray() {
 	if hook == nil {
 		return
 	}
-	tip := "ABI Route 5.0 — Ожидание"
+	tip := "ABI Route — Ожидание"
 	if boosted {
 		if ping > 0 {
-			tip = fmt.Sprintf("ABI Route 5.0 — В работе · %s (%d мс)", city, ping)
+			tip = fmt.Sprintf("ABI Route — В работе · %s (%d мс)", city, ping)
 		} else {
-			tip = fmt.Sprintf("ABI Route 5.0 — В работе · %s", city)
+			tip = fmt.Sprintf("ABI Route — В работе · %s", city)
 		}
 	}
 	hook(boosted, tip, st.GlobalHotkey)
 }
 
 func (e *Engine) Shutdown() {
-	select {
-	case <-e.stopBg:
-	default:
+	e.shutdownOnce.Do(func() {
+		e.mu.Lock()
 		close(e.stopBg)
-	}
-	e.CancelOperation()
-	if e.radar != nil {
+		if e.opCancel != nil {
+			e.opCancel()
+		}
+		pending, started := e.opDone, e.started
+		e.mu.Unlock()
 		e.radar.Stop()
-	}
-	e.mu.Lock()
-	t := e.tun
-	e.tun = nil
-	e.status = "idle"
-	e.mu.Unlock()
-	if t != nil {
-		_ = t.Close()
-	}
-	blocker.ClearFirewallBlocks()
+		if pending != nil {
+			<-pending
+		}
+		e.stopTunnelInternal(true)
+		if started {
+			blocker.ClearFirewallBlocks()
+		}
+	})
 }
 
 func (e *Engine) emit(topic string, payload any) {
+	select {
+	case <-e.stopBg:
+		return
+	default:
+	}
 	if e.onEvent != nil {
 		e.onEvent(topic, payload)
 	}
@@ -210,7 +237,9 @@ func (e *Engine) log(level, msg string) {
 
 func protocolLabel(proto string, st config.Settings) string {
 	switch proto {
-	case "awg_quic", "auto", "":
+	case "auto", "":
+		return "Авто · WARP / MASQUE"
+	case "awg_quic":
 		if st.Warp != nil && st.Warp.WarpPlus {
 			return "WARP+ Argo · AmneziaWG 2.0 QUIC"
 		}
@@ -249,12 +278,11 @@ func (e *Engine) GetState() DashboardState {
 	statusText := e.statusText
 	busy := e.busy
 	startedAt := e.startedAt
-	actProto := e.activeProto
-	if actProto == "" {
-		actProto = st.Protocol
-	}
+	actProto, title := e.activeProto, e.activeTitle
 	actNode := e.activeNode
-	if actNode.Endpoint == "" {
+	if e.tun == nil {
+		actProto, title = st.Protocol, protocolLabel(st.Protocol, st)
+		actNode = config.NodeInfo{}
 		if st.Protocol == "proxy" && len(st.Proxies) > 0 {
 			px := st.Proxies[0]
 			for _, cand := range st.Proxies {
@@ -264,15 +292,22 @@ func (e *Engine) GetState() DashboardState {
 				}
 			}
 			actNode = config.NodeInfo{
-				Endpoint:     fmt.Sprintf("%s:%d", px.Server, px.Port),
+				Endpoint:     net.JoinHostPort(px.Server, fmt.Sprint(px.Port)),
 				ColoCode:     strings.ToUpper(px.Scheme),
 				City:         px.Name,
 				Country:      "Прокси",
 				TunnelPingMs: px.PingMs,
 			}
-		} else if len(st.Nodes) > 0 {
-			actNode = st.Nodes[0]
+		} else if st.Protocol == "custom" && st.CustomTunnel != nil {
+			actNode = config.NodeInfo{Endpoint: st.CustomTunnel.Endpoint, City: st.CustomTunnel.Name, ColoCode: "VPS"}
+		} else if strings.HasPrefix(st.Protocol, "masque") {
+			actNode.City = "Cloudflare MASQUE"
+		} else if st.Protocol != "proxy" {
+			if len(st.Nodes) > 0 {
+				actNode = st.Nodes[0]
+			}
 			if st.SelectedEndpoint != "auto" && st.SelectedEndpoint != "" {
+				actNode = config.NodeInfo{Endpoint: st.SelectedEndpoint, City: "Выбранный узел"}
 				for _, n := range st.Nodes {
 					if n.Endpoint == st.SelectedEndpoint {
 						actNode = n
@@ -293,13 +328,14 @@ func (e *Engine) GetState() DashboardState {
 	e.mu.Unlock()
 
 	var tStats tunnel.Stats
-	var appliedCount int
+	var applied []string
 	if tun != nil {
 		tStats = tun.Stats()
-		appliedCount = len(tun.AppliedRoutes())
+		applied = tun.AppliedRoutes()
 	}
 
 	effective := e.desiredRoutesForGame(st, activeGame)
+	choices := targetChoices(st, activeGame, effective)
 	radSnap := e.radar.Snapshot()
 
 	blockedSet := map[string]bool{}
@@ -310,12 +346,27 @@ func (e *Engine) GetState() DashboardState {
 	copy(servers, st.SeenServers[activeGame.ID])
 	for i := range servers {
 		servers[i].Blocked = blockedSet[servers[i].IP]
+		servers[i].Routed = !servers[i].Blocked && netwin.InPrefixes(servers[i].IP, applied)
 		if servers[i].Region == "" {
 			servers[i].Region = blocker.ClassifyRegion(servers[i].IP, servers[i].DirectMs)
 		}
 	}
 
+	// Never send tunnel keys or raw proxy links to the WebView on every tick.
+	if w := st.Warp; w != nil {
+		st.Warp = &config.WarpAccount{WarpPlus: w.WarpPlus, IPv4: w.IPv4, Created: w.Created, Source: w.Source}
+	}
+	if c := st.CustomTunnel; c != nil {
+		st.CustomTunnel = &config.CustomTunnelConfig{Name: c.Name, Endpoint: c.Endpoint, AddressV4: c.AddressV4, MTU: c.MTU, Created: c.Created}
+	}
+	st.Masque, st.SeenServers, st.LearnedRanges, st.CustomGames = nil, nil, nil, nil
+	hasSub := st.SubscriptionURL != ""
+	st.SubscriptionURL = ""
+	for i := range st.Proxies {
+		st.Proxies[i].RawURI, st.Proxies[i].SubURL = "", ""
+	}
 	return DashboardState{
+		PingChoices:         choices,
 		Version:             config.AppVersion,
 		IsAdmin:             netwin.IsAdmin(),
 		Status:              status,
@@ -326,14 +377,15 @@ func (e *Engine) GetState() DashboardState {
 		Catalog:             catalog,
 		Settings:            st,
 		ActiveProtocol:      actProto,
-		ActiveProtocolTitle: protocolLabel(actProto, st),
+		ActiveProtocolTitle: title,
 		ActiveNode:          actNode,
 		RouteMetrics:        metrics,
 		TunnelStats:         tStats,
-		AppliedRouteCount:   appliedCount,
+		AppliedRouteCount:   len(applied),
 		DeferredRouteCount:  defCount,
 		EffectiveRoutes:     effective,
 		UpdateInfo:          upd,
+		HasSubscription:     hasSub,
 		History:             hist,
 		Radar:               radSnap,
 		Servers:             servers,
@@ -354,11 +406,22 @@ func (e *Engine) IsBoosted() bool {
 
 func (e *Engine) beginOp(status, text string) (context.Context, func(), error) {
 	e.mu.Lock()
+	select {
+	case <-e.stopBg:
+		e.mu.Unlock()
+		return nil, nil, context.Canceled
+	default:
+	}
+	if e.tun != nil && (status == "scanning" || status == "testing" || status == "registering") {
+		e.mu.Unlock()
+		return nil, nil, fmt.Errorf("сначала остановите ускорение, чтобы проверка не повлияла на матч")
+	}
 	if e.busy {
 		e.mu.Unlock()
 		return nil, nil, fmt.Errorf("предыдущая операция ещё выполняется")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	e.opDone = make(chan struct{})
 	e.opCancel = cancel
 	e.busy = true
 	if status != "" {
@@ -372,6 +435,12 @@ func (e *Engine) beginOp(status, text string) (context.Context, func(), error) {
 
 	done := func() {
 		e.mu.Lock()
+		if ctx.Err() != nil && e.tun == nil {
+			e.statusText = "Операция отменена"
+		}
+		cancel()
+		close(e.opDone)
+		e.opDone = nil
 		e.busy = false
 		e.opCancel = nil
 		if e.tun != nil {
@@ -388,31 +457,33 @@ func (e *Engine) beginOp(status, text string) (context.Context, func(), error) {
 func (e *Engine) CancelOperation() {
 	e.mu.Lock()
 	cancel := e.opCancel
-	e.mu.Unlock()
 	if cancel != nil {
 		cancel()
-		e.log("warn", "Операция прервана пользователем.")
+	}
+	e.mu.Unlock()
+	if cancel != nil {
+		e.log("info", "Операция отменена.")
 	}
 }
 
 func (e *Engine) SelectGame(gameID string) DashboardState {
+	e.routeMu.Lock()
+	defer e.routeMu.Unlock()
+	prev := e.store.Get()
+	g := games.FindGame(gameID, prev.CustomGames)
+	e.mu.Lock()
+	locked := e.busy || e.tun != nil
+	e.mu.Unlock()
+	if locked || g.ID != gameID || prev.ActiveGameID == gameID {
+		return e.GetState()
+	}
+	e.clearSession()
 	_ = e.store.Update(func(st *config.Settings) {
 		st.ActiveGameID = gameID
 	})
-	st := e.store.Get()
-	g := games.FindGame(gameID, st.CustomGames)
 	e.radar.SetTargetProcesses(g.Processes, e.currentEndpointHost())
 	e.log("info", fmt.Sprintf("Выбрана игра: %s (%s)", g.Name, strings.Join(g.Processes, ", ")))
 
-	e.mu.Lock()
-	tun := e.tun
-	e.mu.Unlock()
-	if tun != nil {
-		routes := e.desiredRoutesForGame(st, g)
-		if err := tun.UpdateRoutes(routes); err == nil {
-			e.log("ok", fmt.Sprintf("Маршруты переключены на %s (%d подсетей).", g.Name, len(routes)))
-		}
-	}
 	state := e.GetState()
 	e.emit("engine:state", state)
 	return state
@@ -436,6 +507,14 @@ func (e *Engine) LaunchActiveGame() error {
 }
 
 func (e *Engine) AddCustomGame(name, exeNames, rawSubnets string) (DashboardState, error) {
+	e.routeMu.Lock()
+	defer e.routeMu.Unlock()
+	e.mu.Lock()
+	locked := e.busy || e.tun != nil
+	e.mu.Unlock()
+	if locked {
+		return e.GetState(), fmt.Errorf("для смены игры остановите ускорение и дождитесь окончания проверки")
+	}
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return e.GetState(), fmt.Errorf("укажите название игры или приложения")
@@ -443,12 +522,17 @@ func (e *Engine) AddCustomGame(name, exeNames, rawSubnets string) (DashboardStat
 	var procs []string
 	var exePath string
 	for _, p := range strings.FieldsFunc(exeNames, func(r rune) bool { return r == ',' || r == ';' || r == '\n' }) {
-		clean := strings.TrimSpace(strings.Trim(p, `"`))
+		clean := strings.Trim(strings.TrimSpace(p), `"`)
 		if clean == "" {
 			continue
 		}
-		if strings.ContainsAny(clean, `\/`) && exePath == "" {
-			exePath = clean
+		if strings.ContainsAny(clean, `\/`) {
+			if strings.HasSuffix(clean, `\`) || strings.HasSuffix(clean, "/") || !strings.HasSuffix(strings.ToLower(clean), ".exe") {
+				return e.GetState(), fmt.Errorf("укажите полный путь к файлу .exe")
+			}
+			if exePath == "" {
+				exePath = clean
+			}
 			parts := strings.FieldsFunc(clean, func(r rune) bool { return r == '\\' || r == '/' })
 			clean = parts[len(parts)-1]
 		}
@@ -468,7 +552,7 @@ func (e *Engine) AddCustomGame(name, exeNames, rawSubnets string) (DashboardStat
 	}
 	ranges = netwin.NormalizePrefixes(ranges, "")
 
-	id := fmt.Sprintf("custom-%d", time.Now().Unix())
+	id := fmt.Sprintf("custom-%d", time.Now().UnixNano())
 	short := strings.ToUpper(name)
 	if len([]rune(short)) > 3 {
 		short = string([]rune(short)[:3])
@@ -486,7 +570,8 @@ func (e *Engine) AddCustomGame(name, exeNames, rawSubnets string) (DashboardStat
 		})
 		st.ActiveGameID = id
 	})
-	e.radar.SetTargetProcesses(procs, e.currentEndpointHost())
+	e.clearSession()
+	e.radar.SetTargetProcesses(procs, "")
 	e.log("ok", fmt.Sprintf("Добавлено приложение «%s» (%s).", name, strings.Join(procs, ", ")))
 	state := e.GetState()
 	e.emit("engine:state", state)
@@ -505,25 +590,7 @@ func (e *Engine) AddProxyLinks(rawText string) (DashboardState, error) {
 		bindIP = phys.IP
 	}
 
-	var wg sync.WaitGroup
-	for i := range nodes {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			nodes[idx].PingMs = proxy.MeasureNodeTCPPing(nodes[idx].Server, nodes[idx].Port, bindIP)
-		}(i)
-	}
-	wg.Wait()
-
-	sort.SliceStable(nodes, func(i, j int) bool {
-		if nodes[i].PingMs == 0 {
-			return false
-		}
-		if nodes[j].PingMs == 0 {
-			return true
-		}
-		return nodes[i].PingMs < nodes[j].PingMs
-	})
+	measureProxyNodes(nodes, bindIP)
 
 	_ = e.store.Update(func(st *config.Settings) {
 		existing := map[string]bool{}
@@ -541,11 +608,6 @@ func (e *Engine) AddProxyLinks(rawText string) (DashboardState, error) {
 		st.ActiveProxyID = nodes[0].ID
 		st.Protocol = "proxy"
 	})
-	e.mu.Lock()
-	e.activeProto = "proxy"
-	e.activeNode = config.NodeInfo{}
-	e.mu.Unlock()
-
 	e.log("ok", fmt.Sprintf("Добавлено %d прокси-узлов (VLESS / Hysteria2). Выбран «%s».", len(nodes), nodes[0].Name))
 	state := e.GetState()
 	e.emit("engine:state", state)
@@ -554,6 +616,10 @@ func (e *Engine) AddProxyLinks(rawText string) (DashboardState, error) {
 
 // SyncSubscription downloads a subscription URL (Happ / v2rayN / Marzban / 3x-ui) and refreshes its proxy nodes.
 func (e *Engine) SyncSubscription(subURL string) (DashboardState, error) {
+	subURL = strings.TrimSpace(subURL)
+	if subURL == "" {
+		subURL = e.store.Get().SubscriptionURL
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	nodes, err := proxy.FetchSubscription(ctx, subURL)
@@ -566,50 +632,47 @@ func (e *Engine) SyncSubscription(subURL string) (DashboardState, error) {
 	if phys != nil {
 		bindIP = phys.IP
 	}
-	sem := make(chan struct{}, 16)
-	var wg sync.WaitGroup
-	for i := range nodes {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(idx int) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			nodes[idx].PingMs = proxy.MeasureNodeTCPPing(nodes[idx].Server, nodes[idx].Port, bindIP)
-		}(i)
-	}
-	wg.Wait()
-
-	sort.SliceStable(nodes, func(i, j int) bool {
-		if nodes[i].PingMs == 0 {
-			return false
-		}
-		if nodes[j].PingMs == 0 {
-			return true
-		}
-		return nodes[i].PingMs < nodes[j].PingMs
-	})
+	measureProxyNodes(nodes, bindIP)
 
 	_ = e.store.Update(func(st *config.Settings) {
+		ids := make(map[string]bool, len(nodes))
+		for _, n := range nodes {
+			ids[n.ID] = true
+		}
 		var kept []config.ProxyNode
 		for _, old := range st.Proxies {
-			if old.SubURL == "" || old.SubURL != subURL {
+			if old.SubURL != subURL && !ids[old.ID] {
 				kept = append(kept, old)
 			}
 		}
 		st.Proxies = append(nodes, kept...)
+		if st.SubscriptionURL != subURL || !ids[st.ActiveProxyID] {
+			st.ActiveProxyID = nodes[0].ID
+		}
 		st.SubscriptionURL = subURL
-		st.ActiveProxyID = nodes[0].ID
 		st.Protocol = "proxy"
 	})
-	e.mu.Lock()
-	e.activeProto = "proxy"
-	e.activeNode = config.NodeInfo{}
-	e.mu.Unlock()
-
-	e.log("ok", fmt.Sprintf("Подписка обновлена: загружено %d серверов, лучший «%s» (%d мс).", len(nodes), nodes[0].Name, nodes[0].PingMs))
+	e.log("ok", fmt.Sprintf("Подписка обновлена. Загружено серверов — %d.", len(nodes)))
 	state := e.GetState()
 	e.emit("engine:state", state)
 	return state, nil
+}
+
+func measureProxyNodes(nodes []config.ProxyNode, bindIP string) {
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 16)
+	for i, n := range nodes {
+		if n.Scheme == "hysteria2" {
+			continue
+		}
+		sem <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			nodes[i].PingMs = proxy.MeasureNodeTCPPing(n.Server, n.Port, bindIP)
+		})
+	}
+	wg.Wait()
+	sort.SliceStable(nodes, func(i, j int) bool { a, b := nodes[i].PingMs, nodes[j].PingMs; return a > 0 && (b == 0 || a < b) })
 }
 
 func (e *Engine) SelectProxy(proxyID string) DashboardState {
@@ -617,10 +680,6 @@ func (e *Engine) SelectProxy(proxyID string) DashboardState {
 		st.ActiveProxyID = proxyID
 		st.Protocol = "proxy"
 	})
-	e.mu.Lock()
-	e.activeProto = "proxy"
-	e.activeNode = config.NodeInfo{}
-	e.mu.Unlock()
 	state := e.GetState()
 	e.emit("engine:state", state)
 	return state
@@ -720,10 +779,15 @@ func (e *Engine) SetHighPingFilter(enabled bool, thresholdMs int) DashboardState
 }
 
 func (e *Engine) ToggleBlockServer(ip string) DashboardState {
+	e.routeMu.Lock()
+	defer e.routeMu.Unlock()
 	ip = strings.TrimSpace(ip)
-	if ip == "" {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || !netwin.IsPublicIPv4(addr) || !netwin.IsAdmin() {
+		e.log("err", "Для блокировки нужны права администратора и IPv4 игрового сервера")
 		return e.GetState()
 	}
+	prev := e.store.Get()
 	var nowBlocked bool
 	_ = e.store.Update(func(s *config.Settings) {
 		var next []string
@@ -742,9 +806,12 @@ func (e *Engine) ToggleBlockServer(ip string) DashboardState {
 		s.BlockedIPs = next
 	})
 	st := e.store.Get()
-	_ = blocker.SyncFirewallBlocks(st.BlockedIPs)
-	if nowBlocked {
-		e.log("warn", fmt.Sprintf("Сервер %s заблокирован в Windows Firewall — игра выберет другой сервер.", ip))
+	if err := blocker.SyncFirewallBlocks(st.BlockedIPs); err != nil {
+		_ = e.store.Update(func(s *config.Settings) { s.BlockedIPs = prev.BlockedIPs })
+		_ = blocker.SyncFirewallBlocks(prev.BlockedIPs)
+		e.log("err", "Не удалось обновить Windows Firewall")
+	} else if nowBlocked {
+		e.log("warn", fmt.Sprintf("Сервер %s заблокирован в Windows Firewall.", ip))
 	} else {
 		e.log("info", fmt.Sprintf("Блокировка сервера %s снята.", ip))
 	}
@@ -754,6 +821,8 @@ func (e *Engine) ToggleBlockServer(ip string) DashboardState {
 }
 
 func (e *Engine) ClearBlockedServers() DashboardState {
+	e.routeMu.Lock()
+	defer e.routeMu.Unlock()
 	_ = e.store.Update(func(s *config.Settings) {
 		s.BlockedIPs = []string{}
 	})
@@ -766,6 +835,8 @@ func (e *Engine) ClearBlockedServers() DashboardState {
 
 // Manual Subnet & Exclusion Editor
 func (e *Engine) SaveManualRoutes(manualLines, excludedLines string) DashboardState {
+	e.routeMu.Lock()
+	defer e.routeMu.Unlock()
 	parseLines := func(txt string) []string {
 		var out []string
 		for _, f := range strings.FieldsFunc(txt, func(r rune) bool { return r == '\n' || r == ',' || r == ';' || r == ' ' }) {
@@ -785,26 +856,32 @@ func (e *Engine) SaveManualRoutes(manualLines, excludedLines string) DashboardSt
 		s.ExcludedRanges[gid] = exc
 	})
 
-	st := e.store.Get()
-	g := games.FindGame(gid, st.CustomGames)
-	e.mu.Lock()
-	tun := e.tun
-	e.mu.Unlock()
-	if tun != nil {
-		_ = tun.UpdateRoutes(e.desiredRoutesForGame(st, g))
+	if e.refreshRoutes() {
+		e.log("ok", "Пользовательские подсети и исключения сохранены.")
 	}
-	e.log("ok", "Пользовательские подсети и исключения сохранены.")
 	state := e.GetState()
 	e.emit("engine:state", state)
 	return state
 }
 
 func (e *Engine) ResetLearnedRoutes() DashboardState {
+	e.routeMu.Lock()
+	defer e.routeMu.Unlock()
 	_ = e.store.Update(func(s *config.Settings) {
 		delete(s.LearnedRanges, s.ActiveGameID)
 		delete(s.SeenServers, s.ActiveGameID)
+		delete(s.PingTargets, s.ActiveGameID)
 	})
-	e.log("info", "Выученные радаром адреса сброшены до заводских пресетов.")
+	e.mu.Lock()
+	e.deferred = nil
+	e.generation++
+	e.metrics = RouteMetrics{}
+	e.history = nil
+	e.mu.Unlock()
+	e.radar.ResetHits()
+	if e.refreshRoutes() {
+		e.log("info", "Выученные радаром адреса сброшены.")
+	}
 	state := e.GetState()
 	e.emit("engine:state", state)
 	return state
@@ -853,6 +930,9 @@ func (e *Engine) InstallUpdateNow() error {
 }
 
 func (e *Engine) UpdateOptions(protocol, selectedEndpoint string, raidProtection, autoFailover, autoLearn bool, subnetPrefix int) DashboardState {
+	e.routeMu.Lock()
+	defer e.routeMu.Unlock()
+	prev := e.store.Get()
 	_ = e.store.Update(func(st *config.Settings) {
 		if protocol != "" {
 			st.Protocol = protocol
@@ -867,19 +947,21 @@ func (e *Engine) UpdateOptions(protocol, selectedEndpoint string, raidProtection
 			st.SubnetPrefix = subnetPrefix
 		}
 	})
-	e.mu.Lock()
-	if e.tun == nil && protocol != "" {
-		e.activeProto = protocol
-		e.activeNode = config.NodeInfo{}
+	if !raidProtection {
+		e.mu.Lock()
+		e.deferred = nil
+		e.mu.Unlock()
 	}
-	e.mu.Unlock()
+	if prev.SubnetPrefix != subnetPrefix || prev.RaidProtection != raidProtection {
+		e.refreshRoutes()
+	}
 	state := e.GetState()
 	e.emit("engine:state", state)
 	return state
 }
 
 func (e *Engine) GenerateWarpProfile() error {
-	ctx, done, err := e.beginOp("connecting", "Регистрация бесплатного профиля Cloudflare WARP…")
+	ctx, done, err := e.beginOp("registering", "Регистрация профиля Cloudflare WARP…")
 	if err != nil {
 		return err
 	}
@@ -888,12 +970,13 @@ func (e *Engine) GenerateWarpProfile() error {
 		e.log("info", "Регистрирую новый ключ Cloudflare WARP (обход DNS через DoH)…")
 		acct, err := warp.RegisterWireGuard(ctx)
 		if err != nil {
-			e.log("err", fmt.Sprintf("Ошибка регистрации WARP: %v", err))
+			e.failOperation(ctx, err)
 			return
 		}
 		_ = e.store.Update(func(st *config.Settings) {
 			st.Warp = acct
 		})
+		e.setStatusText("Профиль WARP создан")
 		e.log("ok", fmt.Sprintf("Профиль WARP создан (внутренний адрес %s).", acct.IPv4))
 	}()
 	return nil
@@ -925,12 +1008,11 @@ func (e *Engine) ImportTunnelConfig(input, name string) error {
 				PublicKey:     custom.PublicKey,
 				PeerPublicKey: custom.PeerPublicKey,
 				IPv4:          custom.AddressV4,
+				Endpoint:      custom.Endpoint,
 				Created:       custom.Created,
 				Source:        "import",
 			}
-			if st.Protocol == "custom" {
-				st.Protocol = "awg_quic"
-			}
+			st.Protocol, st.SelectedEndpoint = "auto", "auto"
 		} else {
 			st.CustomTunnel = custom
 			st.Protocol = "custom"
@@ -950,7 +1032,7 @@ func (e *Engine) ExportTunnelConf() (string, error) {
 	game := games.FindGame(st.ActiveGameID, st.CustomGames)
 	routes := e.desiredRoutesForGame(st, game)
 	if len(routes) == 0 {
-		routes = game.PresetRanges
+		return "", fmt.Errorf("нет подсетей для экспорта после применения исключений")
 	}
 	if st.Protocol == "custom" && st.CustomTunnel != nil {
 		ct := st.CustomTunnel
@@ -984,7 +1066,7 @@ func (e *Engine) ScanEndpoints() error {
 			e.log("info", "Профиля WARP ещё нет — регистрирую автоматически…")
 			acct, err := warp.RegisterWireGuard(ctx)
 			if err != nil {
-				e.log("err", fmt.Sprintf("Не удалось создать профиль WARP: %v", err))
+				e.failOperation(ctx, err)
 				return
 			}
 			_ = e.store.Update(func(s *config.Settings) { s.Warp = acct })
@@ -1002,16 +1084,16 @@ func (e *Engine) ScanEndpoints() error {
 			mode = "awg_quic"
 		}
 		prof := obf.BuildProfile(mode, st.MimicSNI)
-		e.log("info", fmt.Sprintf("Сканирую ~420 эндпоинтов с профилем «%s» и проверкой ICMP внутри туннеля…", prof.Title))
-
-		nodes, err := probe.ScanNodes(ctx, st.Warp, prof, bindIP, func(cur, total int) {
-			e.emit("engine:scan_progress", map[string]int{"done": cur, "total": total})
-		})
+		e.log("info", "Проверяю доступность WARP и задержку до игровой цели.")
+		game := games.FindGame(st.ActiveGameID, st.CustomGames)
+		target, _ := e.gameTarget(st, game, e.desiredRoutesForGame(st, game))
+		nodes, err := probe.CheckRoutes(ctx, st, prof, bindIP, probe.RouteCheck{TargetIP: target, Full: true, Progress: e.scanProgress})
 		if err != nil {
+			e.failOperation(ctx, err)
 			return
 		}
 		if len(nodes) == 0 {
-			e.log("warn", "Узлы WireGuard/AmneziaWG не ответили по UDP. При запуске будет использован резервный протокол MASQUE HTTP/3 (:443).")
+			e.failOperation(ctx, fmt.Errorf("узлы WARP не ответили. Попробуйте автоматический режим с MASQUE"))
 			return
 		}
 
@@ -1019,9 +1101,7 @@ func (e *Engine) ScanEndpoints() error {
 			s.Nodes = nodes
 		})
 		best := nodes[0]
-		e.mu.Lock()
-		e.activeNode = best
-		e.mu.Unlock()
+		e.setStatusText(fmt.Sprintf("Узлы проверены. Рекомендуем %s", best.City))
 		e.log("ok", fmt.Sprintf("Найдено %d рабочих узлов! Лучший: %s (%s) — %d мс (%s).",
 			len(nodes), best.City, best.ColoCode, best.TunnelPingMs, best.Endpoint))
 	}()
@@ -1029,33 +1109,73 @@ func (e *Engine) ScanEndpoints() error {
 }
 
 func (e *Engine) BoostOneClick(gameID string) error {
+	return e.connect(gameID, nil)
+}
+
+func (e *Engine) connect(gameID string, failed tunnel.Runner) error {
 	if !netwin.IsAdmin() {
 		e.log("err", "Для запуска встроенного адаптера Wintun требуются права администратора.")
 		return fmt.Errorf("запустите ABI Route от имени администратора")
 	}
 
-	if gameID != "" {
-		_ = e.store.Update(func(st *config.Settings) { st.ActiveGameID = gameID })
+	e.routeMu.Lock()
+	defer e.routeMu.Unlock()
+	st := e.store.Get()
+	if gameID == "" {
+		gameID = st.ActiveGameID
 	}
-
+	game := games.FindGame(gameID, st.CustomGames)
+	if game.ID != gameID {
+		return fmt.Errorf("игра не найдена")
+	}
+	e.mu.Lock()
+	current, avoid := e.tun, ""
+	if failed != nil {
+		avoid = e.activeNode.Endpoint
+	}
+	e.mu.Unlock()
+	if failed != nil && (current != failed || !st.AutoFailover || e.radar.Snapshot().GameRunning) {
+		return nil
+	}
+	if current != nil && st.RaidProtection && e.radar.Snapshot().GameRunning {
+		return fmt.Errorf("защита матча включена. Остановите ускорение перед сменой маршрута")
+	}
 	ctx, done, err := e.beginOp("connecting", "Подготовка оптимального игрового маршрута…")
 	if err != nil {
 		return err
 	}
 
+	if st.ActiveGameID != gameID {
+		_ = e.store.Update(func(s *config.Settings) { s.ActiveGameID = gameID })
+		e.radar.SetTargetProcesses(game.Processes, "")
+	}
 	go func() {
 		defer done()
-		if err := e.startBoostFlow(ctx); err != nil {
-			e.log("err", fmt.Sprintf("Не удалось включить ускорение: %v", err))
-			e.mu.Lock()
-			e.statusText = err.Error()
-			e.mu.Unlock()
+		if err := e.startBoostFlow(ctx, avoid); err != nil {
+			e.failOperation(ctx, err)
 		}
 	}()
 	return nil
 }
 
-func (e *Engine) startBoostFlow(ctx context.Context) error {
+func (e *Engine) failOperation(ctx context.Context, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	e.mu.Lock()
+	e.statusText = err.Error()
+	e.mu.Unlock()
+	e.log("err", err.Error())
+}
+
+func (e *Engine) scanProgress(cur, total int) {
+	e.emit("engine:scan_progress", map[string]int{"done": cur, "total": total})
+}
+
+func (e *Engine) startBoostFlow(ctx context.Context, avoid string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	e.stopTunnelInternal(true)
 
 	st := e.store.Get()
@@ -1064,17 +1184,10 @@ func (e *Engine) startBoostFlow(ctx context.Context) error {
 	bindIP := ""
 	if phys != nil {
 		bindIP = phys.IP
-		if rStats := probe.MeasureDirect(phys.Gateway, 0, bindIP, 2); rStats != nil {
-			e.mu.Lock()
-			e.metrics.RouterPingMs = rStats.MedianMs
-			e.mu.Unlock()
-		}
 	}
 
 	routes := e.desiredRoutesForGame(st, game)
-	if len(routes) == 0 {
-		routes = []string{"1.1.1.1/32"}
-	}
+	target, _ := e.gameTarget(st, game, routes)
 
 	// Case 0: VLESS / Hysteria2 / Trojan / SS / SOCKS5 Proxy via SingBox Wintun
 	if st.Protocol == "proxy" {
@@ -1102,18 +1215,20 @@ func (e *Engine) startBoostFlow(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		e.activateTunnel(sbTun, "proxy", config.NodeInfo{
-			Endpoint:     fmt.Sprintf("%s:%d", chosenPx.Server, chosenPx.Port),
+		return e.activateTunnel(ctx, sbTun, "proxy", config.NodeInfo{
+			Endpoint:     net.JoinHostPort(chosenPx.Server, fmt.Sprint(chosenPx.Port)),
 			ColoCode:     strings.ToUpper(chosenPx.Scheme),
 			City:         chosenPx.Name,
 			Country:      "Свой прокси",
 			TunnelPingMs: chosenPx.PingMs,
 		}, game, chosenPx.Server)
-		return nil
 	}
 
 	// Case 1: Custom imported VPS (.conf / vpn://)
-	if st.Protocol == "custom" && st.CustomTunnel != nil {
+	if st.Protocol == "custom" {
+		if st.CustomTunnel == nil {
+			return fmt.Errorf("импортируйте профиль своего сервера")
+		}
 		ct := st.CustomTunnel
 		e.setStatusText(fmt.Sprintf("Подключение к своему серверу %s…", ct.Name))
 		prof := obf.Profile{Jc: ct.Jc, Jmin: ct.Jmin, Jmax: ct.Jmax, I: ct.I}
@@ -1135,13 +1250,12 @@ func (e *Engine) startBoostFlow(ctx context.Context) error {
 			return err
 		}
 		host, _, _ := net.SplitHostPort(ct.Endpoint)
-		e.activateTunnel(tunRun, "custom", config.NodeInfo{
+		return e.activateTunnel(ctx, tunRun, "custom", config.NodeInfo{
 			Endpoint: ct.Endpoint,
 			ColoCode: "VPS",
 			City:     ct.Name,
 			Country:  "Свой сервер",
 		}, game, host)
-		return nil
 	}
 
 	// Case 2: Explicit MASQUE HTTP/3 or HTTP/2
@@ -1171,45 +1285,20 @@ func (e *Engine) startBoostFlow(ctx context.Context) error {
 			return ctx.Err()
 		}
 		prof := obf.BuildProfile(m, st.MimicSNI)
-		var chosen config.NodeInfo
-
-		if st.SelectedEndpoint != "" && st.SelectedEndpoint != "auto" {
-			chosen = config.NodeInfo{Endpoint: st.SelectedEndpoint, ColoCode: "CF", City: "Выбранный узел"}
-			for _, n := range st.Nodes {
-				if n.Endpoint == st.SelectedEndpoint {
-					chosen = n
-					break
-				}
-			}
-		} else if len(st.Nodes) > 0 {
-			top := st.Nodes[0]
-			if sess, err := probe.NewProbeSession(st.Warp.PrivateKey, st.Warp.PeerPublicKey, "", st.Warp.IPv4, top.Endpoint, prof, bindIP); err == nil {
-				if _, err := sess.Handshake(1200 * time.Millisecond); err == nil {
-					if rtt, err := sess.PingICMP("1.1.1.1", 1, 900*time.Millisecond); err == nil {
-						top.TunnelPingMs = int(rtt)
-						chosen = top
-					}
-				}
-				sess.Close()
-			}
+		e.setStatusText(fmt.Sprintf("Сравнение маршрутов (%s)…", prof.Title))
+		nodes, err := probe.CheckRoutes(ctx, st, prof, bindIP, probe.RouteCheck{TargetIP: target, Pinned: st.SelectedEndpoint, Avoid: avoid, Progress: e.scanProgress})
+		if err != nil {
+			return err
 		}
-
-		if chosen.Endpoint == "" {
-			e.setStatusText(fmt.Sprintf("Подбор лучшего узла (%s)…", prof.Title))
-			nodes, err := probe.ScanNodes(ctx, st.Warp, prof, bindIP, func(cur, total int) {
-				e.emit("engine:scan_progress", map[string]int{"done": cur, "total": total})
-			})
-			if err != nil {
-				return err
-			}
-			if len(nodes) > 0 {
+		if len(nodes) > 0 {
+			chosen := nodes[0]
+			if st.SelectedEndpoint == "auto" {
 				_ = e.store.Update(func(s *config.Settings) { s.Nodes = nodes })
-				chosen = nodes[0]
 			}
-		}
-
-		if chosen.Endpoint != "" {
 			e.setStatusText(fmt.Sprintf("Запуск туннеля Wintun через %s (%s)…", chosen.City, chosen.ColoCode))
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			tunRun, err := tunnel.StartAWG(tunnel.AWGConfig{
 				PrivateKeyB64: st.Warp.PrivateKey,
 				PeerPubKeyB64: st.Warp.PeerPublicKey,
@@ -1222,15 +1311,17 @@ func (e *Engine) startBoostFlow(ctx context.Context) error {
 			})
 			if err == nil {
 				host, _, _ := net.SplitHostPort(chosen.Endpoint)
-				e.activateTunnel(tunRun, m, chosen, game, host)
-				return nil
+				return e.activateTunnel(ctx, tunRun, m, chosen, game, host)
 			}
-			e.log("warn", fmt.Sprintf("Попытка %s не удалась: %v", m, err))
+			return err
 		}
 	}
 
+	if st.SelectedEndpoint != "auto" && st.SelectedEndpoint != "" {
+		return fmt.Errorf("выбранный узел не ответил. Выберите другой узел или автовыбор")
+	}
 	if st.Protocol == "auto" || st.Protocol == "" {
-		e.log("warn", "Провайдер блокирует UDP WireGuard — автоматически переключаюсь на резервный протокол WARP MASQUE (HTTP/3 :443)…")
+		e.log("warn", "Узлы WARP не ответили. Пробую MASQUE HTTP/3…")
 		if err := e.startMASQUEFlow(ctx, false, game, routes, phys); err == nil {
 			return nil
 		}
@@ -1242,6 +1333,9 @@ func (e *Engine) startBoostFlow(ctx context.Context) error {
 }
 
 func (e *Engine) startMASQUEFlow(ctx context.Context, useH2 bool, game games.GameProfile, routes []string, phys *netwin.PhysicalNIC) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	st := e.store.Get()
 	if st.Masque == nil || st.Masque.PrivateKeyDERB64 == "" {
 		e.setStatusText("Регистрация ключей Cloudflare MASQUE (HTTP/3)…")
@@ -1262,7 +1356,7 @@ func (e *Engine) startMASQUEFlow(ctx context.Context, useH2 bool, game games.Gam
 	}
 
 	e.setStatusText(fmt.Sprintf("Подключение MASQUE (%s)…", ep))
-	tunRun, err := tunnel.StartMASQUE(tunnel.MASQUEConfig{
+	tunRun, err := tunnel.StartMASQUE(ctx, tunnel.MASQUEConfig{
 		Account:  st.Masque,
 		UseHTTP2: useH2,
 		MTU:      st.MTU,
@@ -1273,25 +1367,45 @@ func (e *Engine) startMASQUEFlow(ctx context.Context, useH2 bool, game games.Gam
 		return err
 	}
 	host, _, _ := net.SplitHostPort(ep)
-	e.activateTunnel(tunRun, protoName, config.NodeInfo{
+	return e.activateTunnel(ctx, tunRun, protoName, config.NodeInfo{
 		Endpoint: ep,
-		ColoCode: "H3",
+		ColoCode: strings.ToUpper(strings.TrimPrefix(protoName, "masque_")),
 		City:     "Cloudflare MASQUE",
 		Country:  "HTTPS :443",
 	}, game, host)
-	return nil
 }
 
-func (e *Engine) activateTunnel(tunRun tunnel.Runner, proto string, node config.NodeInfo, game games.GameProfile, epHost string) {
+func (e *Engine) activateTunnel(ctx context.Context, tunRun tunnel.Runner, proto string, node config.NodeInfo, game games.GameProfile, epHost string) error {
+	e.routeMu.Lock()
+	defer e.routeMu.Unlock()
 	st := e.store.Get()
+	if ctx.Err() != nil || st.ActiveGameID != game.ID {
+		_ = tunRun.Close()
+		return context.Canceled
+	}
+	// The radar may have learned routes while we were comparing nodes.
+	if err := tunRun.UpdateRoutes(e.desiredRoutesForGame(st, game)); err != nil {
+		_ = tunRun.Close()
+		return err
+	}
 	e.mu.Lock()
+	if ctx.Err() != nil {
+		e.mu.Unlock()
+		_ = tunRun.Close()
+		return ctx.Err()
+	}
 	e.tun = tunRun
+	e.generation++
 	e.status = "boosted"
 	e.startedAt = time.Now().Unix()
 	e.activeProto = proto
+	e.activeTitle = protocolLabel(proto, st)
+	if proto == "proxy" {
+		e.activeTitle = node.ColoCode + " · " + node.City
+	}
 	e.activeNode = node
 	e.metrics.Hop1NodeMs = node.TunnelPingMs
-	e.statusText = fmt.Sprintf("Ускорение активно · %s (%s)", node.City, protocolLabel(proto, st))
+	e.statusText = fmt.Sprintf("Маршрут включён · %s", node.City)
 	e.healthFails = 0
 	e.mu.Unlock()
 
@@ -1301,6 +1415,7 @@ func (e *Engine) activateTunnel(tunRun tunnel.Runner, proto string, node config.
 
 	go e.measureTelemetryOnce()
 	e.pushState()
+	return nil
 }
 
 func (e *Engine) StopBoost() DashboardState {
@@ -1311,12 +1426,25 @@ func (e *Engine) StopBoost() DashboardState {
 	return state
 }
 
+func (e *Engine) clearSession() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.generation++
+	e.activeNode, e.activeProto, e.activeTitle = config.NodeInfo{}, "", ""
+	e.metrics, e.history, e.deferred = RouteMetrics{}, nil, nil
+	e.healthFails, e.lastRx, e.startedAt = 0, 0, 0
+	if !e.busy {
+		e.statusText = "Готов к ускорению"
+	}
+}
+
 func (e *Engine) stopTunnelInternal(silent bool) {
+	e.routeMu.Lock()
+	defer e.routeMu.Unlock()
+	e.clearSession()
 	e.mu.Lock()
 	tun := e.tun
 	e.tun = nil
-	e.startedAt = 0
-	e.deferred = nil
 	if !silent {
 		e.status = "idle"
 		e.statusText = "Туннель остановлен · Игра идёт напрямую"
@@ -1325,6 +1453,8 @@ func (e *Engine) stopTunnelInternal(silent bool) {
 
 	if tun != nil {
 		_ = tun.Close()
+		st := e.store.Get()
+		e.radar.SetTargetProcesses(games.FindGame(st.ActiveGameID, st.CustomGames).Processes, "")
 		if !silent {
 			e.log("info", "Туннель остановлен, маршруты игры возвращены на прямой канал.")
 		}
@@ -1352,10 +1482,9 @@ func (e *Engine) currentEndpointHost() string {
 
 func (e *Engine) desiredRoutesForGame(st config.Settings, g games.GameProfile) []string {
 	var all []string
+	all = append(all, g.PresetRanges...)
 	if st.SubnetPrefix == 16 && len(g.WideRanges) > 0 {
 		all = append(all, g.WideRanges...)
-	} else {
-		all = append(all, g.PresetRanges...)
 	}
 	all = append(all, st.LearnedRanges[g.ID]...)
 	all = append(all, st.ManualRanges[g.ID]...)
@@ -1363,18 +1492,7 @@ func (e *Engine) desiredRoutesForGame(st config.Settings, g games.GameProfile) [
 	excl := append([]string{}, g.IgnoreRanges...)
 	excl = append(excl, st.ExcludedRanges[g.ID]...)
 
-	norm := netwin.NormalizePrefixes(all, "")
-	if len(excl) == 0 {
-		return norm
-	}
-	var filtered []string
-	for _, r := range norm {
-		ipPart := strings.Split(r, "/")[0]
-		if !netwin.InPrefixes(ipPart, excl) {
-			filtered = append(filtered, r)
-		}
-	}
-	return filtered
+	return netwin.SubtractPrefixes(all, excl)
 }
 
 func (e *Engine) handleGameToggle(running bool) {
@@ -1389,7 +1507,10 @@ func (e *Engine) handleGameToggle(running bool) {
 	} else {
 		e.log("info", fmt.Sprintf("%s закрыта.", g.Name))
 		e.flushDeferredRoutes()
-		if st.AutoStopOnExit && e.IsBoosted() {
+		e.mu.Lock()
+		connecting := e.status == "connecting"
+		e.mu.Unlock()
+		if st.AutoStopOnExit && (e.IsBoosted() || connecting) {
 			e.log("info", "Игра закрыта — автоматически выключаю туннель.")
 			e.StopBoost()
 		}
@@ -1398,6 +1519,9 @@ func (e *Engine) handleGameToggle(running bool) {
 }
 
 func (e *Engine) handleDiscoveredServer(hit radar.EndpointHit) {
+	e.mu.Lock()
+	gen, tun, proto := e.generation, e.tun, e.activeProto
+	e.mu.Unlock()
 	st := e.store.Get()
 	g := games.FindGame(st.ActiveGameID, st.CustomGames)
 	excl := append([]string{}, g.IgnoreRanges...)
@@ -1407,56 +1531,63 @@ func (e *Engine) handleDiscoveredServer(hit radar.EndpointHit) {
 	}
 
 	addr, err := netip.ParseAddr(hit.IP)
-	if err != nil || !addr.Is4() {
+	if err != nil || !netwin.IsPublicIPv4(addr) || slices.Contains(st.BlockedIPs, hit.IP) {
 		return
 	}
-	prefix := netip.PrefixFrom(addr, st.SubnetPrefix).Masked().String()
-	currentDesired := e.desiredRoutesForGame(st, g)
-	isNewSubnet := st.AutoLearn && !netwin.InPrefixes(hit.IP, currentDesired)
 
 	go func() {
+		// Learn before waiting for network probes, which may take several
+		// seconds if the game server ignores ICMP.
+		e.routeMu.Lock()
+		latest := e.store.Get()
+		if !e.currentGeneration(gen) || latest.ActiveGameID != g.ID {
+			e.routeMu.Unlock()
+			return
+		}
+		prefix := netip.PrefixFrom(addr, latest.SubnetPrefix).Masked().String()
+		if latest.AutoLearn && !netwin.InPrefixes(hit.IP, e.desiredRoutesForGame(latest, g)) && !netwin.InPrefixes(hit.IP, latest.ExcludedRanges[g.ID]) {
+			_ = e.store.Update(func(s *config.Settings) {
+				s.LearnedRanges[g.ID] = netwin.NormalizePrefixes(append(s.LearnedRanges[g.ID], prefix), "")
+			})
+			e.applyNewLearnedSubnet(g, prefix)
+		}
+		e.routeMu.Unlock()
 		phys, _ := netwin.DefaultPhysicalInterface()
 		bindIP := ""
 		if phys != nil {
 			bindIP = phys.IP
 		}
-		var dMs, tMs int
-		if ds := probe.MeasureDirect(hit.IP, hit.Port, bindIP, 1); ds != nil {
-			dMs = ds.MedianMs
+		routed := tun != nil && netwin.InPrefixes(hit.IP, tun.AppliedRoutes())
+		count := 1
+		if st.BlockHighPing {
+			count = 3
 		}
-		e.mu.Lock()
-		tunRunning := e.tun != nil
-		e.mu.Unlock()
-		if tunRunning {
-			if ts := probe.MeasureDirect(hit.IP, hit.Port, "", 1); ts != nil {
-				tMs = ts.MedianMs
-			}
+		m := measurePaths(hit.IP, bindIP, routed && proto != "proxy", count)
+		dMs, tMs := m.DirectPingMs, m.BoostedPingMs
+		e.routeMu.Lock()
+		defer e.routeMu.Unlock()
+		if !e.currentGeneration(gen) {
+			return
 		}
 
 		region := blocker.ClassifyRegion(hit.IP, dMs)
 
 		// Auto High-Ping Server Blocker (only during lobby/probing before heavy raid UDP lock-in)
-		effectivePing := tMs
-		if effectivePing == 0 {
-			effectivePing = dMs
+		effectivePing := dMs
+		if routed {
+			effectivePing = tMs
 		}
 		autoBlockedNow := false
 		stLatest := e.store.Get()
-		if stLatest.BlockHighPing && effectivePing > stLatest.MaxPingThresholdMs && hit.Packets < 12 {
-			alreadyBlocked := false
-			for _, b := range stLatest.BlockedIPs {
-				if b == hit.IP {
-					alreadyBlocked = true
-					break
-				}
-			}
-			if !alreadyBlocked {
-				autoBlockedNow = true
-			}
+		if stLatest.ActiveGameID != g.ID || netwin.InPrefixes(hit.IP, stLatest.ExcludedRanges[g.ID]) {
+			return
 		}
+		canBlock := stLatest.BlockHighPing && netwin.IsAdmin() && m.Replies >= 2 && effectivePing > stLatest.MaxPingThresholdMs &&
+			hit.Packets < 12 && !e.radar.ActiveUDPInPrefixes([]string{hit.IP}, 25)
 
 		_ = e.store.Update(func(s *config.Settings) {
-			if autoBlockedNow {
+			if canBlock && !slices.Contains(s.BlockedIPs, hit.IP) {
+				autoBlockedNow = true
 				s.BlockedIPs = append(s.BlockedIPs, hit.IP)
 			}
 			isBlk := autoBlockedNow
@@ -1475,13 +1606,8 @@ func (e *Engine) handleDiscoveredServer(hit radar.EndpointHit) {
 					list[i].Proto = hit.Proto
 					list[i].Role = hit.Role
 					list[i].Region = region
-					if dMs > 0 {
-						list[i].DirectMs = dMs
-					}
-					if tMs > 0 {
-						list[i].TunnelMs = tMs
-					}
-					list[i].Routed = !isBlk
+					list[i].DirectMs, list[i].TunnelMs = dMs, tMs
+					list[i].Routed = routed && !isBlk
 					list[i].Blocked = isBlk
 					list[i].LastSeen = hit.LastSeen
 					updated = true
@@ -1497,7 +1623,7 @@ func (e *Engine) handleDiscoveredServer(hit radar.EndpointHit) {
 					Region:   region,
 					DirectMs: dMs,
 					TunnelMs: tMs,
-					Routed:   !isBlk,
+					Routed:   routed && !isBlk,
 					Blocked:  isBlk,
 					LastSeen: hit.LastSeen,
 				}
@@ -1506,25 +1632,20 @@ func (e *Engine) handleDiscoveredServer(hit radar.EndpointHit) {
 					list = list[:35]
 				}
 			}
+			sort.SliceStable(list, func(i, j int) bool { return list[i].LastSeen > list[j].LastSeen })
 			s.SeenServers[g.ID] = list
-			if isNewSubnet && !autoBlockedNow {
-				s.LearnedRanges[g.ID] = netwin.NormalizePrefixes(append(s.LearnedRanges[g.ID], prefix), "")
-			}
 		})
 
 		if autoBlockedNow {
-			_ = blocker.SyncFirewallBlocks(e.store.Get().BlockedIPs)
-			e.log("warn", fmt.Sprintf("Фильтр пинга: заблокирован далёкий сервер %s (%s, %d мс > %d мс) — подбор найдёт сервер ближе.",
-				hit.IP, region, effectivePing, stLatest.MaxPingThresholdMs))
-			e.pushState()
-			return
+			if err := blocker.SyncFirewallBlocks(e.store.Get().BlockedIPs); err != nil {
+				_ = e.store.Update(func(s *config.Settings) { s.BlockedIPs = stLatest.BlockedIPs })
+				_ = blocker.SyncFirewallBlocks(stLatest.BlockedIPs)
+				e.log("err", "Не удалось применить фильтр Windows Firewall")
+			} else {
+				e.log("warn", fmt.Sprintf("Фильтр пинга заблокировал %s (%d мс)", hit.IP, effectivePing))
+			}
 		}
-
-		if isNewSubnet {
-			e.applyNewLearnedSubnet(g, prefix)
-		} else {
-			e.pushState()
-		}
+		e.pushState()
 	}()
 }
 
@@ -1548,27 +1669,55 @@ func (e *Engine) applyNewLearnedSubnet(g games.GameProfile, prefix string) {
 		return
 	}
 
-	desired := e.desiredRoutesForGame(st, g)
-	if err := tun.UpdateRoutes(desired); err == nil {
+	if e.refreshRoutes() {
 		e.log("ok", fmt.Sprintf("ETW-радар добавил сервер матча %s на лету без перезапуска туннеля.", prefix))
 	}
 	e.pushState()
 }
 
+// Caller holds routeMu. Exclude pending ranges even if a second discovery,
+// manual edit or prefix merge recomputes the full route set during a match.
+func (e *Engine) refreshRoutes() bool {
+	e.mu.Lock()
+	tun, deferred := e.tun, slices.Clone(e.deferred)
+	e.mu.Unlock()
+	if tun == nil {
+		return true
+	}
+	st := e.store.Get()
+	g := games.FindGame(st.ActiveGameID, st.CustomGames)
+	routes := e.desiredRoutesForGame(st, g)
+	if len(deferred) > 0 {
+		routes = netwin.SubtractPrefixes(routes, deferred)
+	}
+	if err := tun.UpdateRoutes(routes); err != nil {
+		e.log("err", err.Error())
+		return false
+	}
+	return true
+}
+
 func (e *Engine) flushDeferredRoutes() {
+	e.routeMu.Lock()
+	defer e.routeMu.Unlock()
 	e.mu.Lock()
 	if len(e.deferred) == 0 || e.tun == nil {
 		e.mu.Unlock()
 		return
 	}
-	tun := e.tun
+	pending := e.deferred
+	if e.radar.ActiveUDPInPrefixes(pending, 25) {
+		e.mu.Unlock()
+		return
+	}
 	e.deferred = nil
 	e.mu.Unlock()
-
-	st := e.store.Get()
-	g := games.FindGame(st.ActiveGameID, st.CustomGames)
-	if err := tun.UpdateRoutes(e.desiredRoutesForGame(st, g)); err == nil {
+	if e.refreshRoutes() {
 		e.log("ok", "Отложенные маршруты серверов применены после завершения матча.")
+	} else {
+		e.mu.Lock()
+		e.deferred = pending
+		e.mu.Unlock()
 	}
 }
 
@@ -1594,123 +1743,4 @@ func (e *Engine) backgroundLoop() {
 			}
 		}
 	}
-}
-
-func (e *Engine) measureTelemetryOnce() {
-	st := e.store.Get()
-	g := games.FindGame(st.ActiveGameID, st.CustomGames)
-
-	targetIP := ""
-	for _, srv := range st.SeenServers[g.ID] {
-		if !srv.Blocked {
-			targetIP = srv.IP
-			break
-		}
-	}
-	if targetIP == "" {
-		if len(g.VerifyTargets) > 0 {
-			targetIP = g.VerifyTargets[0]
-		} else {
-			targetIP = "1.1.1.1"
-		}
-	}
-
-	phys, _ := netwin.DefaultPhysicalInterface()
-	bindIP := ""
-	if phys != nil {
-		bindIP = phys.IP
-	}
-
-	var directMs int
-	if dStat := probe.MeasureDirect(targetIP, 0, bindIP, 2); dStat != nil {
-		directMs = dStat.MedianMs
-	}
-
-	var boostedMs, jitterMs, lossPct, hop1Ms int
-	e.mu.Lock()
-	node := e.activeNode
-	proto := e.activeProto
-	e.mu.Unlock()
-
-	if bStat := probe.MeasureDirect(targetIP, 0, "", 3); bStat != nil && bStat.Method == "ICMP" {
-		boostedMs = bStat.MedianMs
-		jitterMs = bStat.JitterMs
-		lossPct = bStat.LossPct
-	} else if st.Warp != nil && strings.HasPrefix(proto, "awg") && node.Endpoint != "" {
-		prof := obf.BuildProfile(proto, st.MimicSNI)
-		if sess, err := probe.NewProbeSession(st.Warp.PrivateKey, st.Warp.PeerPublicKey, "", st.Warp.IPv4, node.Endpoint, prof, bindIP); err == nil {
-			if _, err := sess.Handshake(1000 * time.Millisecond); err == nil {
-				if nMs, err := sess.PingICMP("1.1.1.1", 1, 800*time.Millisecond); err == nil {
-					hop1Ms = int(nMs)
-				}
-				if gMs, err := sess.PingICMP(targetIP, 2, 1000*time.Millisecond); err == nil {
-					boostedMs = int(gMs)
-				} else if hop1Ms > 0 && directMs > 0 {
-					boostedMs = hop1Ms + maxInt(8, directMs/2)
-				}
-			}
-			sess.Close()
-		}
-	} else if proto == "proxy" && node.TunnelPingMs > 0 && directMs > 0 {
-		hop1Ms = node.TunnelPingMs
-		boostedMs = node.TunnelPingMs + maxInt(6, directMs/3)
-	}
-
-	if hop1Ms == 0 {
-		hop1Ms = node.TunnelPingMs
-		if hop1Ms == 0 && boostedMs > 0 {
-			hop1Ms = boostedMs / 2
-		}
-	}
-	hop2Ms := 0
-	if boostedMs > hop1Ms {
-		hop2Ms = boostedMs - hop1Ms
-	}
-
-	e.mu.Lock()
-	if directMs > 0 {
-		e.metrics.DirectPingMs = directMs
-	}
-	if boostedMs > 0 {
-		e.metrics.BoostedPingMs = boostedMs
-		e.metrics.Hop1NodeMs = hop1Ms
-		e.metrics.Hop2GameMs = hop2Ms
-		e.metrics.JitterMs = jitterMs
-		e.metrics.LossPct = lossPct
-		e.healthFails = 0
-	} else {
-		e.healthFails++
-	}
-	e.metrics.TargetServerIP = targetIP
-
-	if boostedMs > 0 || directMs > 0 {
-		e.history = append(e.history, PingSample{
-			Timestamp: time.Now().Unix(),
-			BoostedMs: boostedMs,
-			DirectMs:  directMs,
-		})
-		if len(e.history) > 60 {
-			e.history = e.history[len(e.history)-60:]
-		}
-	}
-	fails := e.healthFails
-	e.mu.Unlock()
-
-	if fails >= 3 && st.AutoFailover && !e.radar.Snapshot().GameRunning {
-		e.mu.Lock()
-		e.healthFails = 0
-		e.mu.Unlock()
-		e.log("warn", "Текущий узел перестал отвечать — запускаю автоматическое переподключение…")
-		_ = e.BoostOneClick(st.ActiveGameID)
-		return
-	}
-
-	e.pushState()
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }
